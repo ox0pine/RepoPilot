@@ -31,7 +31,7 @@ docker compose logs --tail=100 api worker
 docker compose up -d worker
 ```
 
-不要为了让队列继续执行而重复提交 Run。Worker 重启会清理遗留容器并标记中断，不重放结果未知的工具操作。
+不要为了让队列继续执行而重复提交 Run。Worker 重启会清理遗留容器并标记中断，不重放结果未知的工具操作。对崩溃时仍为 `running` 的 Run，恢复会先清理一次，等待 65 秒让旧 Worker 的在途 Docker create/start 请求结束，再清理第二次；只有第二次确认成功才写入 `interrupted`，否则保留 `running` 并停止领取新任务。正常停止不会跳过这段恢复清理，因此 Compose 的 Worker `stop_grace_period` 为 180 秒；关闭 Worker 前应为恢复预留时间。
 
 ## 常见问题
 

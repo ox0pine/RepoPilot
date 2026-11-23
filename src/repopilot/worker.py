@@ -26,6 +26,9 @@ LOCK_KEY = 721804630
 HEARTBEAT_SECONDS = 2
 POLL_SECONDS = 1
 CANCEL_POLL_SECONDS = 1
+# Workspace Docker CLI calls default to 60 seconds. Let every old create/start
+# process finish before the final absence check after a worker ownership change.
+RECOVERY_QUIESCE_SECONDS = 65
 logger = logging.getLogger(__name__)
 
 
@@ -102,6 +105,7 @@ class Worker:
             return False
 
     async def _recover(self, stop: asyncio.Event, lost: asyncio.Event) -> bool:
+        recovered = []
         for summary in await self.repository.running():
             if lost.is_set():
                 return False
@@ -109,6 +113,22 @@ class Worker:
             if run is None:
                 continue
             if not await self._cleanup(run):
+                return False
+            recovered.append(run)
+        if lost.is_set():
+            return False
+        if recovered:
+            # A dead worker may already have a daemon create/start in flight even
+            # though the first scan saw no container. Wait out its bounded CLI
+            # processes, then remove late arrivals before writing a terminal run.
+            try:
+                async with asyncio.timeout(RECOVERY_QUIESCE_SECONDS):
+                    while not lost.is_set():
+                        await asyncio.sleep(1)
+            except TimeoutError:
+                pass
+        for run in recovered:
+            if lost.is_set() or not await self._cleanup(run):
                 return False
             if lost.is_set():
                 return False

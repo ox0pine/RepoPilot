@@ -16,6 +16,7 @@ from pydantic import SecretStr
 from sqlalchemy import select, text
 from test_workspace import TOKEN, command
 
+from repopilot import worker as worker_module
 from repopilot.domain.settings import ensure_ssh_pair
 from repopilot.domain.tasks import TaskError
 from repopilot.execution import workspace as workspace_module
@@ -102,6 +103,23 @@ class ControlledEngine:
         await self.cleanup_release.wait()
         if self.cleanup_error:
             raise WorkspaceError('Injected cleanup failure')
+
+
+class LateCreateEngine(ControlledEngine):
+    def __init__(self, *, cleanup_error=False):
+        super().__init__(cleanup_error=cleanup_error)
+        self.container_present = False
+
+    async def cleanup(self, run_id):
+        self.cleanups.append(run_id)
+        if len(self.cleanups) == 1:
+            # The old daemon create becomes visible just after the first scan.
+            self.container_present = True
+        else:
+            assert self.container_present
+            if self.cleanup_error:
+                raise WorkspaceError('Injected second cleanup failure')
+            self.container_present = False
 
 
 @asynccontextmanager
@@ -194,7 +212,8 @@ async def test_preexisting_stop_never_claims_or_executes(database, repositories)
 
 
 @pytest.mark.parametrize('cleanup_error', [False, True])
-async def test_startup_recovery_fences_old_owner_without_tool_replay(database, repositories, cleanup_error):
+async def test_startup_recovery_fences_old_owner_without_tool_replay(database, repositories, cleanup_error, monkeypatch):
+    monkeypatch.setattr(worker_module, 'RECOVERY_QUIESCE_SECONDS', 0)
     task, run = await enqueue(database)
     runs = RunRepository(database)
     stale = await runs.claim()
@@ -217,7 +236,44 @@ async def test_startup_recovery_fences_old_owner_without_tool_replay(database, r
     assert detail.finished_at is None if cleanup_error else detail.finished_at is not None
     assert [event.kind for event in detail.events].count('tool_start') == 1
     assert all(event.kind != 'tool_result' for event in detail.events)
-    assert engine.calls == [] and engine.cleanups == [run.id]
+    assert engine.calls == []
+    assert engine.cleanups == [run.id] if cleanup_error else [run.id, run.id]
+
+
+async def test_startup_recovery_rechecks_delayed_container_create(database, repositories, monkeypatch):
+    monkeypatch.setattr(worker_module, 'RECOVERY_QUIESCE_SECONDS', 0, raising=False)
+    task, run = await enqueue(database)
+    runs = RunRepository(database)
+    await runs.claim()
+    engine = LateCreateEngine()
+
+    async with running_worker(database, repositories, engine) as (stop, job):
+        detail = await eventually(
+            lambda: runs.detail(task.id, run.id), lambda value: value.status == 'interrupted',
+        )
+        assert engine.cleanups == [run.id, run.id]
+        assert not engine.container_present
+        assert detail.finished_at is not None
+        stop.set()
+        await asyncio.wait_for(job, 5)
+    assert engine.calls == []
+
+
+async def test_startup_recovery_second_cleanup_failure_stays_running(database, repositories, monkeypatch):
+    monkeypatch.setattr(worker_module, 'RECOVERY_QUIESCE_SECONDS', 0)
+    task, run = await enqueue(database)
+    runs = RunRepository(database)
+    await runs.claim()
+    engine = LateCreateEngine(cleanup_error=True)
+
+    async with running_worker(database, repositories, engine) as (_stop, job):
+        await asyncio.wait_for(job, 5)
+
+    detail = await runs.detail(task.id, run.id)
+    assert detail.status == 'running' and detail.finished_at is None
+    assert detail.error
+    assert engine.cleanups == [run.id, run.id]
+    assert engine.container_present and engine.calls == []
 
 
 @pytest.mark.parametrize('failure', ['commands', 'event', 'cancel_read', 'finish'])
@@ -358,6 +414,7 @@ async def test_real_docker_sleep_cancel_removes_container_before_terminal(databa
 
 async def subprocess_worker(url, schema, key):
     # This child uses only the per-test schema and disposable encrypted fixture settings.
+    worker_module.RECOVERY_QUIESCE_SECONDS = 0
     db = schema_database(url, schema)
     stop = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
@@ -433,6 +490,7 @@ async def test_real_container_cleanup_failure_remains_running_until_recovery(dat
         assert not await absent(run.id)
         assert (await RunRepository(database).detail(other.id, queued.id)).status == 'queued'
         await RunRepository(database).cancel(other.id, queued.id)
+        monkeypatch.setattr(worker_module, 'RECOVERY_QUIESCE_SECONDS', 0)
         recovery_stop = asyncio.Event()
         recovery = asyncio.create_task(Worker(database, *repositories, engine=ExecutionEngine()).run(recovery_stop))
         try:

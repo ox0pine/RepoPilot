@@ -19,7 +19,11 @@ from repopilot.execution.git import (
 from repopilot.execution.process import OutputLimitExceeded, run_command
 from repopilot.integration import github_http
 from repopilot.persistence.deliveries import DeliveryClaim, DeliveryRepository
-from repopilot.persistence.settings import GitHubSettingsRepository, SettingsStorageError
+from repopilot.persistence.settings import (
+    GitHubEncryptionUnavailableError,
+    GitHubSettingsRepository,
+    SettingsStorageError,
+)
 
 GIT_TIMEOUT = 90
 OUTPUT_LIMIT = 16 * 1024
@@ -95,6 +99,10 @@ class DeliveryService:
             )
             result = await self._deliver(claimed, credentials)
             return await self.repository.complete(claimed, **result)
+        except GitHubEncryptionUnavailableError:
+            error = TaskError(503, 'GitHub 凭据加密主密钥不可用，请检查服务配置')
+            await self.repository.fail(claimed, error.detail)
+            raise error from None
         except TaskError as error:
             await self.repository.fail(claimed, error.detail)
             raise
@@ -104,10 +112,14 @@ class DeliveryService:
         except httpx.RequestError:
             await self.repository.fail(claimed, 'GitHub 网络结果未知')
             raise TaskError(502, '无法连接 GitHub；结果可能未知，请重新提交以核对同一分支') from None
-        except BaseException:
+        except asyncio.CancelledError:
             # Client cancellation must not leave the Run locked until lease expiry.
             await asyncio.shield(self.repository.fail(claimed, '修复分支提交已取消'))
             raise
+        except Exception:  # noqa: BLE001 - release the lease without leaking upstream errors
+            error = TaskError(502, '修复分支提交失败，请稍后重试')
+            await self.repository.fail(claimed, error.detail)
+            raise error from None
 
     async def _deliver(self, claim: DeliveryClaim, credentials: GitHubGitCredentials) -> dict:
         owner, repository = _coordinates(claim.source.repository_url)

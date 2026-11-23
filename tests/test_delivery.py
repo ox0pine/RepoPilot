@@ -6,6 +6,7 @@ import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -20,6 +21,7 @@ from repopilot.integration import delivery as delivery_module
 from repopilot.integration.delivery import DeliveryService
 from repopilot.persistence.deliveries import DeliveryClaim, DeliveryRepository
 from repopilot.persistence.runs import RunRepository
+from repopilot.persistence.settings import GitHubEncryptionUnavailableError
 from repopilot.persistence.tasks import TaskRepository
 
 
@@ -80,6 +82,20 @@ async def test_failed_delivery_can_be_explicitly_retried_on_same_branch(database
     second = await repository.claim(task.id, run.id)
     assert isinstance(second, DeliveryClaim)
     assert second.token != first.token and second.branch == first.branch
+
+
+async def test_delivery_reports_missing_encryption_key_without_cancellation():
+    claimed = SimpleNamespace()
+    repository = SimpleNamespace(claim=AsyncMock(return_value=claimed), fail=AsyncMock())
+    settings = SimpleNamespace(load=AsyncMock(side_effect=GitHubEncryptionUnavailableError()))
+    service = DeliveryService(repository, settings)
+
+    with pytest.raises(TaskError) as error:
+        await service.create(uuid4(), uuid4())
+
+    assert error.value.status_code == 503
+    assert '主密钥' in error.value.detail
+    repository.fail.assert_awaited_once_with(claimed, error.value.detail)
 
 
 async def test_delivery_requires_token_owner_to_match_repository(database):

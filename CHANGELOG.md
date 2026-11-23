@@ -6,6 +6,21 @@
 
 ## 未发布
 
+### Worker 恢复与交付异常边界修复
+
+- Worker 启动恢复改为两阶段容器确认：先清理现存容器，再等待 65 秒（覆盖旧 Docker CLI 最长 60 秒请求和锁丢失检测），再次清理后才写入 `interrupted`。旧 Worker 已提交但延迟可见的 create/start 不再因第一次扫描为空而被误认为清理完成；第二次清理失败仍保留 `running`。停止请求只阻止领取新任务，不跳过恢复清理。
+- Compose 的 Worker `stop_grace_period` 从 60 秒提高到 180 秒，避免 65 秒恢复窗口尚未结束就强杀 Worker；第二次清理后、写终态前仍会再次检查 advisory lock，锁丢失时不写过期结果。
+- 交付时缺少或配置错误的 `GITHUB_CREDENTIALS_KEY` 现在记录明确的配置错误并返回 503，不再落入通用异常分支、返回未处理 500 并误记为“修复分支提交已取消”。客户端取消仍按取消记录，其他异常统一使用安全的失败信息并释放交付租约。
+- 新增恢复回归：第一次清理后迟到的容器必须被第二次清理移除，且不能重放工具；第二次清理失败必须保留 `running`。新增交付回归：主密钥异常必须返回可操作的 503，持久化错误与 API 错误一致。
+- 验证：专用 PostgreSQL/Redis 上最终全量后端 `501 passed, 55 skipped`（未启用真实 Docker 场景）；Worker/交付定向回归 `24 passed, 4 skipped`；`docker compose config -q` 通过；Worker 与交付模块 LSP 无诊断。全仓 Ruff 仍为基线的 99 项，本次未新增；交付、进程及其新增测试的定向 Ruff 全部通过。
+
+### 子进程输出限额与终止时序修复
+
+- `execution/process.py` 不再先等待进程退出、后读取 stdout/stderr 收集任务。此前收集器超过字节限额后停止读取，但子进程可能因管道已满而阻塞，导致输出超限被拖成超时；现在同时等待退出与收集任务，超限异常立即中断等待并终止整个进程组。
+- 异常清理改为先终止并取消原任务，再排空 stdout/stderr（不保留额外输出），最后等待退出。asyncio 要等所有管道断开后才唤醒 `Process.wait()`，原顺序在 macOS 上会因未读管道数据永久卡住，即使进程退出码已经是 `-9`。
+- 新增 `tests/test_process.py`，用退出受控、stdout 已超限且终止后仍有未读数据的阻塞进程复现两层时序缺陷；测试带外层超时，原实现会稳定失败，修复后立即抛出 `OutputLimitExceeded` 并确认发送进程组终止信号。
+- 验证：专用 PostgreSQL/Redis 上全量后端 `498 passed, 55 skipped`（未启用真实 Docker 场景），共享调用方定向回归 `44 passed, 7 skipped`；两个改动文件的 Ruff 检查通过，进程模块 LSP 无诊断；macOS 宿主和 Linux Python 3.12 容器中写入 1 MiB、限额 1 KiB 的真实阻塞子进程均在 0.01 秒返回 `OutputLimitExceeded`，不再等待 5 秒超时；前端 `npm --prefix web run build` 通过。
+
 ### 审阅界面收尾：详情列加宽与重复信息删除
 
 按 slop 检查表逐屏复核了登录、任务列表、新建任务、任务详情（补丁与检查）、设置对话框及深色主题，没有命中任何一条：单一中性阶梯加 logo 的钴蓝强调、lucide 单尺寸单描边、零 emoji、400/500 两档字重、tabular 数字、一条缓动曲线、`prefers-reduced-motion` 全部关闭、补丁与检查表本身是这屏的主视觉。只做三处收尾：

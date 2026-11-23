@@ -69,17 +69,22 @@ async def run_command(
     tasks: list[asyncio.Task] = [task for task in (stdout, stderr, waiter, writer) if task is not None]
     try:
         async with asyncio.timeout(timeout):
-            if poll is None:
-                await waiter
-            else:
-                while not waiter.done():
-                    # Surface an oversized stream now instead of after exit.
-                    for task in (stdout, stderr):
-                        if task is not None and task.done():
-                            task.result()
+            pending = {waiter, stdout}
+            if stderr is not None:
+                pending.add(stderr)
+            while not waiter.done():
+                done, pending = await asyncio.wait(
+                    pending, timeout=0.1 if poll is not None else None,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                # A collector that stopped at its byte budget must interrupt the
+                # process wait: the child may be blocked on the now-unread pipe.
+                for completed in done:
+                    if completed is not waiter:
+                        completed.result()
+                if poll is not None:
                     poll()
-                    await asyncio.sleep(0.1)
-                await waiter
+            await waiter
             output = await stdout
             error = b'' if stderr is None else await stderr
             if writer is not None:
@@ -95,6 +100,14 @@ async def run_command(
             except (ProcessLookupError, PermissionError):
                 # Already gone, or no longer signalable from this session.
                 pass
-        await process.wait()
         await asyncio.gather(*tasks, return_exceptions=True)
+        # asyncio wakes Process.wait() only after every pipe disconnects. Keep
+        # draining after cancellation, without retaining another byte, or a
+        # killed writer can leave wait() pending forever (notably on macOS).
+        streams = [process.stdout] if process.stderr is None else [process.stdout, process.stderr]
+        async def drain(stream: asyncio.StreamReader) -> None:
+            while await stream.read(65536):
+                pass
+        await asyncio.gather(*(drain(stream) for stream in streams), return_exceptions=True)
+        await process.wait()
         raise
