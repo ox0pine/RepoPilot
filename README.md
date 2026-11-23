@@ -9,11 +9,12 @@
   自托管、人工审批、Docker 隔离执行。
 </p>
 
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue" alt="License: PolyForm Noncommercial"></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12%2B-blue?logo=python&amp;logoColor=white" alt="Python 3.12+"></a>
-  <a href="compose.yaml"><img src="https://img.shields.io/badge/deploy-Docker%20Compose-2496ED?logo=docker&amp;logoColor=white" alt="Deployment: Docker Compose"></a>
-</p>
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
+[![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)](pyproject.toml)
+[![Vue 3](https://img.shields.io/badge/Vue-3-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](web/package.json)
+[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](web/package.json)
+[![Docker Compose](https://img.shields.io/badge/Docker_Compose-2496ED?style=flat-square&logo=docker&logoColor=white)](compose.yaml)
+[![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm_Noncommercial-555?style=flat-square)](LICENSE)
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
@@ -31,7 +32,6 @@ RepoPilot 是面向 Python、React 和 Vue 仓库的自托管 AI 编码工作台
 <p align="center">
   <img src="docs/images/workbench-diff.png" alt="RepoPilot 审阅页，展示执行状态、检查结果和按文件分组的代码差异" width="100%">
 </p>
-<p align="center"><sub>在同一页面审阅执行状态、检查结果与代码差异，确认后再交付</sub></p>
 
 ## 核心特性
 
