@@ -84,7 +84,7 @@ docker compose up -d --build --wait
 docker compose ps -a
 ```
 
-访问 **http://127.0.0.1:8081/**，使用 `API_TOKEN` 登录。启动命令会同时构建执行镜像并启动 Worker；`runtime` 服务成功退出属于正常状态。
+访问 [http://127.0.0.1:8081/](http://127.0.0.1:8081/)，使用 `API_TOKEN` 登录。启动命令会同时构建执行镜像并启动 Worker；`runtime` 服务成功退出属于正常状态。
 
 ### 3. 创建第一个任务
 
