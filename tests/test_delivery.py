@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,7 +15,12 @@ import pytest
 from factories import PATCH, completed_run, make_goal, make_source
 from pydantic import ValidationError
 
-from repopilot.domain.runs import CreateDeliveryRequest, CreateRunRequest, RunDelivery
+from repopilot.domain.runs import (
+    CreateDeliveryRequest,
+    CreateRunRequest,
+    RunDelivery,
+    render_delivery_templates,
+)
 from repopilot.domain.tasks import TaskError
 from repopilot.execution.git import GitHubGitCredentials
 from repopilot.integration import delivery as delivery_module
@@ -25,10 +31,23 @@ from repopilot.persistence.settings import GitHubEncryptionUnavailableError
 from repopilot.persistence.tasks import TaskRepository
 
 
-def test_delivery_request_is_explicit_and_option_free():
-    assert CreateDeliveryRequest().model_dump() == {}
-    with pytest.raises(ValidationError):
-        CreateDeliveryRequest(branch='main')
+def test_delivery_request_accepts_only_bounded_supported_templates():
+    assert CreateDeliveryRequest().model_dump() == {
+        'branch_template': None, 'commit_message_template': None,
+    }
+    payload = CreateDeliveryRequest(
+        branch_template='fix/issue-{issue_number}-{run_id}',
+        commit_message_template='fix: {goal_summary} (#{issue_number})',
+    )
+    assert payload.branch_template == 'fix/issue-{issue_number}-{run_id}'
+    assert payload.commit_message_template == 'fix: {goal_summary} (#{issue_number})'
+    for changes in (
+        {'branch': 'main'}, {'branch_template': 'fix/{unknown}'},
+        {'commit_message_template': '{run_id:upper}'},
+        {'branch_template': '{{issue_number}}'}, {'branch_template': 1},
+    ):
+        with pytest.raises(ValidationError):
+            CreateDeliveryRequest(**changes)
 
 
 async def test_delivery_rejects_noncompleted_empty_and_missing_artifacts(database):
@@ -59,10 +78,13 @@ async def test_delivery_is_single_flight_and_completed_result_is_idempotent(data
     claim = await repository.claim(task.id, run.id)
     assert isinstance(claim, DeliveryClaim)
     assert claim.source.baseline_commit == 'a' * 40
-    assert claim.branch == f'repopilot/run-{run.id}'
-    with pytest.raises(TaskError) as concurrent:
-        await repository.claim(task.id, run.id)
-    assert concurrent.value.status_code == 409
+    assert claim.branch == f'repopilot/issue-1/run-{run.id}'
+    assert claim.commit_message == 'fix: 解决问题 (#1)'
+    assert claim.goal_summary == '解决问题'
+    concurrent = await repository.claim(task.id, run.id)
+    assert isinstance(concurrent, RunDelivery)
+    assert concurrent.status == 'delivering' and concurrent.branch == claim.branch
+    assert concurrent.commit_sha is None and concurrent.error is None
     delivered = await repository.complete(
         claim, commit_sha='b' * 40,
         branch_url=f'https://github.com/example/repo/tree/{claim.branch}',
@@ -84,35 +106,92 @@ async def test_failed_delivery_can_be_explicitly_retried_on_same_branch(database
     assert second.token != first.token and second.branch == first.branch
 
 
-async def test_delivery_reports_missing_encryption_key_without_cancellation():
+async def test_custom_templates_are_fixed_across_polling_and_retries(database):
+    task, run = await completed_run(database)
+    repository = DeliveryRepository(database)
+    payload = CreateDeliveryRequest(
+        branch_template='fixes/issue-{issue_number}/{run_id}',
+        commit_message_template='fix: {goal_summary} [issue #{issue_number}]',
+    )
+    first = await repository.claim(task.id, run.id, payload)
+    assert isinstance(first, DeliveryClaim)
+    assert first.branch == f'fixes/issue-1/{run.id}'
+    assert first.commit_message == 'fix: 解决问题 [issue #1]'
+
+    polling = await repository.claim(task.id, run.id)
+    assert isinstance(polling, RunDelivery) and polling.status == 'delivering'
+    assert polling.branch == first.branch and polling.commit_message == first.commit_message
+    same = await repository.claim(task.id, run.id, payload)
+    assert same == polling
+    for changes in (
+        {'branch_template': 'different/{run_id}'},
+        {'commit_message_template': 'different {goal_summary}'},
+    ):
+        with pytest.raises(TaskError) as changed:
+            await repository.claim(task.id, run.id, payload.model_copy(update=changes))
+        assert changed.value.status_code == 409
+
+    await repository.fail(first, 'safe failure')
+    failed = await RunRepository(database).detail(task.id, run.id)
+    assert failed.delivery is not None and failed.delivery.status == 'failed'
+    assert failed.delivery.error == 'safe failure'
+    retry = await repository.claim(task.id, run.id)
+    assert isinstance(retry, DeliveryClaim)
+    assert retry.branch == first.branch and retry.commit_message == first.commit_message
+
+
+@pytest.mark.parametrize('branch', [
+    '', '@', 'HEAD', '-bad', '/bad', 'bad/', 'bad//name', 'bad..name',
+    '.bad/name', 'bad/.name', 'bad.lock', 'bad name', 'bad:name', 'bad\\name',
+    'bad\x00name', 'x' * 201,
+])
+def test_delivery_rejects_unsafe_rendered_branch_names(branch):
+    with pytest.raises(TaskError) as invalid:
+        render_delivery_templates(uuid4(), 1, 'Goal', branch, 'safe commit')
+    assert invalid.value.status_code == 422
+
+
+@pytest.mark.parametrize('message', ['', '   ', 'bad\x00message', 'bad\nmessage', 'x' * 1001])
+def test_delivery_bounds_rendered_commit_messages(message):
+    with pytest.raises(TaskError) as invalid:
+        render_delivery_templates(uuid4(), 1, 'Goal', 'safe/{run_id}', message)
+    assert invalid.value.status_code == 422
+
+
+async def test_delivery_persists_missing_encryption_key_without_cancellation():
     claimed = SimpleNamespace()
-    repository = SimpleNamespace(claim=AsyncMock(return_value=claimed), fail=AsyncMock())
+    repository = SimpleNamespace(fail=AsyncMock())
     settings = SimpleNamespace(load=AsyncMock(side_effect=GitHubEncryptionUnavailableError()))
     service = DeliveryService(repository, settings)
 
-    with pytest.raises(TaskError) as error:
-        await service.create(uuid4(), uuid4())
+    await service._execute(claimed)
 
-    assert error.value.status_code == 503
-    assert '主密钥' in error.value.detail
-    repository.fail.assert_awaited_once_with(claimed, error.value.detail)
+    detail = repository.fail.await_args.args[1]
+    assert '主密钥' in detail
+    repository.fail.assert_awaited_once_with(claimed, detail)
 
 
-async def test_delivery_requires_token_owner_to_match_repository(database):
+@pytest.mark.parametrize('permissions', [None, {}, {'push': False}, {'push': 'true'}])
+async def test_delivery_requires_explicit_repository_push_permission(database, permissions):
     task, run = await completed_run(database)
     repository = DeliveryRepository(database)
     claim = await repository.claim(task.id, run.id)
     assert isinstance(claim, DeliveryClaim)
+    paths = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == '/user':
-            return httpx.Response(200, json={'login': 'someone-else'})
-        return httpx.Response(200, json={'default_branch': 'main'})
+        paths.append(request.url.path)
+        assert request.url.path == '/repos/example/repo'
+        body = {'default_branch': 'main'}
+        if permissions is not None:
+            body['permissions'] = permissions
+        return httpx.Response(200, json=body)
 
     service = DeliveryService(repository, object(), transport=httpx.MockTransport(handler))
-    with pytest.raises(TaskError) as wrong_owner:
+    with pytest.raises(TaskError) as denied:
         await service._deliver(claim, GitHubGitCredentials(api_token='token', private_key=''))
-    assert wrong_owner.value.status_code == 409
+    assert denied.value.status_code == 422
+    assert paths == ['/repos/example/repo']
 
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(
@@ -172,13 +251,20 @@ async def local_claim(database, baseline: str, patch: str = PATCH):
     return claim
 
 
-async def test_real_local_git_delivery_is_fixed_idempotent_and_never_moves_default(database, tmp_path, monkeypatch):
+async def test_real_local_git_delivery_to_writable_organization_is_fixed_and_idempotent(database, tmp_path, monkeypatch):
     _, remote, baseline = local_repository(tmp_path)
     local_boundaries(monkeypatch, remote)
     claim = await local_claim(database, baseline)
+    claim = replace(
+        claim,
+        source=claim.source.model_copy(update={
+            'repository_url': 'https://github.com/example-organization/repo',
+        }),
+    )
 
     async def metadata(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={'login': 'example'} if request.url.path == '/user' else {'default_branch': 'main'})
+        assert request.url.path == '/repos/example-organization/repo'
+        return httpx.Response(200, json={'default_branch': 'main', 'permissions': {'push': True}})
 
     service = DeliveryService(DeliveryRepository(database), object(), transport=httpx.MockTransport(metadata))
     credentials = GitHubGitCredentials(api_token='token', private_key='')
@@ -190,6 +276,7 @@ async def test_real_local_git_delivery_is_fixed_idempotent_and_never_moves_defau
     branch_sha = git(tmp_path, '--git-dir', str(remote), 'rev-parse', f'refs/heads/{claim.branch}')
     assert branch_sha == first['commit_sha']
     assert git(tmp_path, '--git-dir', str(remote), 'rev-parse', f'{branch_sha}^') == baseline
+    assert git(tmp_path, '--git-dir', str(remote), 'show', '-s', '--format=%B', branch_sha) == 'fix: 解决问题 (#1)'
     assert git(tmp_path, '--git-dir', str(remote), 'show', f'{branch_sha}:value.txt') == 'new'
 
 
@@ -200,7 +287,8 @@ async def test_real_local_git_delivery_rejects_existing_different_branch(databas
     git(tmp_path, '--git-dir', str(remote), 'branch', claim.branch, baseline)
 
     async def metadata(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={'login': 'example'} if request.url.path == '/user' else {'default_branch': 'main'})
+        assert request.url.path == '/repos/example/repo'
+        return httpx.Response(200, json={'default_branch': 'main', 'permissions': {'push': True}})
 
     service = DeliveryService(DeliveryRepository(database), object(), transport=httpx.MockTransport(metadata))
     with pytest.raises(TaskError) as collision:
@@ -221,7 +309,8 @@ async def test_real_local_git_delivery_rejects_git_metadata_patch_without_hook_e
     claim = await local_claim(database, baseline, malicious)
 
     async def metadata(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={'login': 'example'} if request.url.path == '/user' else {'default_branch': 'main'})
+        assert request.url.path == '/repos/example/repo'
+        return httpx.Response(200, json={'default_branch': 'main', 'permissions': {'push': True}})
 
     service = DeliveryService(DeliveryRepository(database), object(), transport=httpx.MockTransport(metadata))
     with pytest.raises(TaskError):

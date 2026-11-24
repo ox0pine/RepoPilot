@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NButton, NInput, NSkeleton } from 'naive-ui'
 import { ArrowLeft, CheckCircle2, CircleAlert, Copy, LoaderCircle, MessageSquare } from '@lucide/vue'
 import GoalCard from '../components/GoalCard.vue'
-import RunPanel from '../components/RunPanel.vue'
 import { approveGoal, generateGoal, getTask, type GenerationAction, type TaskDetail, type TaskGoal } from '../api/tasks'
 import { createRun } from '../api/runs'
 import { followLink, isPlainClick } from '../router'
@@ -15,6 +14,7 @@ import { repositoryName } from '../lib/github'
 import { createRequestGate } from '../lib/liveRequest'
 import { TASK_STATUS_LABELS, TASK_STATUS_TONES } from '../lib/taskStatus'
 
+const RunPanel = defineAsyncComponent(() => import('../components/RunPanel.vue'))
 const props = defineProps<{ taskId: string }>()
 const emit = defineEmits<{ settings: []; changed: [] }>()
 const task = ref<TaskDetail | null>(null)

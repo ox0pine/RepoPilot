@@ -5,15 +5,22 @@ import json
 from uuid import uuid4
 
 import pytest
-from pydantic import ValidationError
-from sqlalchemy import text, update
 from factories import approved_task, make_goal, make_request, make_source, ready
+from pydantic import ValidationError
+from sqlalchemy import event, select, text, update
 
 from repopilot.domain.runs import CreateRunRequest
 from repopilot.domain.tasks import TaskError
 from repopilot.persistence.database import TaskRow
-from repopilot.persistence.runs import RunRepository
+from repopilot.persistence.runs import RunRepository, RunRow
 from repopilot.persistence.tasks import TaskRepository
+
+
+async def expire_lease(database, run_id):
+    async with database.session() as session, session.begin():
+        await session.execute(update(RunRow).where(RunRow.id == run_id).values(
+            lease_expires_at=text("clock_timestamp() - interval '1 second'"),
+        ))
 
 
 @pytest.mark.parametrize('changes', [
@@ -23,7 +30,7 @@ from repopilot.persistence.tasks import TaskRepository
     {'host_path': '/tmp'}, {'environment': {'TOKEN': 'secret'}}, {'docker_args': ['--privileged']},
 ])
 def test_run_request_rejects_invalid_or_privileged_input(changes):
-    payload = dict(expected_revision=1, goal_version=1)
+    payload = {'expected_revision': 1, 'goal_version': 1}
     payload.update(changes)
     with pytest.raises(ValidationError):
         CreateRunRequest(**payload)
@@ -120,19 +127,19 @@ async def test_queued_cancel_is_terminal_idempotent_and_task_scoped(database):
 
 
 async def test_authenticated_run_api_and_secret_nonstorage(api_client, database):
-    client, calls, controls = api_client
-    payload = dict(repository_url='https://github.com/example/repo', baseline_commit='a' * 40,
-                   issue_url='https://github.com/example/repo/issues/1')
+    client, calls, _controls = api_client
+    payload = {'repository_url': 'https://github.com/example/repo', 'baseline_commit': 'a' * 40,
+               'issue_url': 'https://github.com/example/repo/issues/1'}
     created = await client.post('/api/tasks', json=payload)
     assert created.status_code == 201
     task = created.json()
     path = '/api/tasks/' + task['id']
-    task = (await client.post(path + '/goal', json=dict(expected_revision=task['revision'], action='generate'))).json()
-    task = (await client.post(path + '/approve', json=dict(expected_revision=task['revision'], goal_version=1))).json()
+    task = (await client.post(path + '/goal', json={'expected_revision': task['revision'], 'action': 'generate'})).json()
+    task = (await client.post(path + '/approve', json={'expected_revision': task['revision'], 'goal_version': 1})).json()
     assert (await client.get(path + '/runs')).json() == []
     execution = await client.get('/api/execution')
     assert execution.status_code == 200
-    body = dict(expected_revision=task['revision'], goal_version=1)
+    body = {'expected_revision': task['revision'], 'goal_version': 1}
     for former_input in ({'image': 'user-image:latest'}, {'setup_command': ''}, {'check_command': 'true'}):
         assert (await client.post(path + '/runs', json=body | former_input)).status_code == 422
     count = len(calls)
@@ -148,12 +155,20 @@ async def test_authenticated_run_api_and_secret_nonstorage(api_client, database)
     assert len(calls) == count
     assert (await client.post(path + '/runs', json=body)).status_code == 409
     assert (await client.get(run_path)).json() == run
+    progress_response = await client.get(run_path + '/progress?after_event_id=0')
+    assert progress_response.status_code == 200
+    progress = progress_response.json()
+    for key in ('id', 'task_id', 'goal_version', 'status', 'cancel_requested', 'created_at',
+                'started_at', 'finished_at', 'error'):
+        assert progress[key] == run[key]
+    assert progress['events'] == [] and progress['delivery'] is None and not progress['has_more_events']
+    assert all(key not in progress for key in ('image', 'setup_command', 'check_command', 'report', 'patch', 'checks'))
     listed = (await client.get(path + '/runs')).json()
     assert [item['id'] for item in listed] == [run['id']]
     assert 'setup_command' not in listed[0] and 'events' not in listed[0]
     latest = (await client.get(path)).json()
     assert latest['revision'] == task['revision'] + 1
-    assert (await client.post(path + '/goal', json=dict(expected_revision=latest['revision'], action='revise', feedback='Change scope'))).status_code == 409
+    assert (await client.post(path + '/goal', json={'expected_revision': latest['revision'], 'action': 'revise', 'feedback': 'Change scope'})).status_code == 409
     # Inspect only Run-owned tables: settings legitimately retain the configured credentials.
     async with database.session() as session:
         for table in ('runs', 'run_events'):
@@ -170,6 +185,7 @@ async def test_authenticated_run_api_and_secret_nonstorage(api_client, database)
     for method, route, data in [
         ('GET', '/api/execution', None), ('POST', path + '/runs', body),
         ('GET', path + '/runs', None), ('GET', run_path, None),
+        ('GET', run_path + '/progress?after_event_id=0', None),
         ('POST', run_path + '/cancel', None),
     ]:
         assert (await client.request(method, route, json=data)).status_code == 401
@@ -185,6 +201,86 @@ async def test_run_uses_system_image_and_empty_initial_commands(database):
     assert claimed.image == run.image
 
 
+async def test_detail_and_progress_skip_run_lock_while_worker_writes_stay_fenced(database):
+    runs = RunRepository(database)
+    task = await approved_task(database)
+    run = await runs.create(task.id, make_request(task))
+    claimed = await runs.claim()
+    write_lock_attempted = asyncio.Event()
+
+    def watch_lock(connection, cursor, statement, parameters, context, executemany):
+        if 'FROM runs' in statement and 'FOR UPDATE' in statement:
+            write_lock_attempted.set()
+
+    async with database.session() as blocker, blocker.begin():
+        await blocker.scalar(select(RunRow).where(RunRow.id == run.id).with_for_update())
+        detail = await asyncio.wait_for(runs.detail(task.id, run.id), 5)
+        assert detail.id == run.id and detail.status == 'running'
+        progress = await asyncio.wait_for(runs.progress(task.id, run.id), 5)
+        assert progress.id == run.id and progress.events == [] and not progress.has_more_events
+        event.listen(database.engine.sync_engine, 'before_cursor_execute', watch_lock)
+        appended = asyncio.create_task(runs.append_event(
+            run.id, claimed.worker_token, 'assistant', {'text': 'Current worker'},
+        ))
+        try:
+            await asyncio.wait_for(write_lock_attempted.wait(), 5)
+            assert not appended.done()
+        except BaseException:
+            appended.cancel()
+            await asyncio.gather(appended, return_exceptions=True)
+            raise
+        finally:
+            event.remove(database.engine.sync_engine, 'before_cursor_execute', watch_lock)
+    assert await asyncio.wait_for(appended, 5)
+
+    await expire_lease(database, run.id)
+    await runs.recover(run.id)
+    assert not await runs.append_event(run.id, claimed.worker_token, 'assistant', {'text': 'Stale worker'})
+    assert await runs.finish(run.id, claimed.worker_token, status='completed', cleanup_confirmed=True) is None
+
+
+async def test_progress_pages_events_and_matches_detail_delivery(database):
+    from repopilot.persistence.deliveries import DeliveryRepository
+
+    runs = RunRepository(database)
+    task, other = await approved_task(database), await approved_task(database, 2)
+    run = await runs.create(task.id, make_request(task))
+    claimed = await runs.claim()
+    for sequence in range(101):
+        assert await runs.append_event(run.id, claimed.worker_token, 'assistant', {'sequence': sequence})
+    ended = await runs.finish(
+        run.id, claimed.worker_token, status='completed', patch='small patch', cleanup_confirmed=True,
+    )
+    assert len(ended.events) == 102
+
+    deliveries = DeliveryRepository(database)
+    delivery_claim = await deliveries.claim(task.id, run.id)
+    delivered = await deliveries.complete(
+        delivery_claim, commit_sha='b' * 40,
+        branch_url=f'https://github.com/example/repo/tree/{delivery_claim.branch}',
+        compare_url=f'https://github.com/example/repo/compare/main...{delivery_claim.branch}',
+    )
+    detail = await runs.detail(task.id, run.id)
+    first = await runs.progress(task.id, run.id)
+    assert [event.id for event in first.events] == [event.id for event in ended.events[:100]]
+    assert [event.payload.get('sequence') for event in first.events] == list(range(100))
+    assert first.has_more_events and first.delivery == detail.delivery == delivered
+    assert 'report' not in first.model_dump() and 'patch' not in first.model_dump()
+
+    second = await runs.progress(task.id, run.id, after_event_id=first.events[-1].id)
+    assert [event.id for event in second.events] == [event.id for event in ended.events[100:]]
+    assert not second.has_more_events and second.delivery == delivered
+    empty = await runs.progress(task.id, run.id, after_event_id=ended.events[-1].id)
+    assert empty.events == [] and not empty.has_more_events
+
+    with pytest.raises(TaskError) as hidden:
+        await runs.progress(other.id, run.id)
+    assert hidden.value.status_code == 404
+    with pytest.raises(TaskError) as absent:
+        await runs.progress(task.id, uuid4())
+    assert absent.value.status_code == 404
+
+
 async def test_execution_commands_are_fenced_and_frozen_after_resolution(database):
     runs = RunRepository(database)
     task = await approved_task(database)
@@ -196,13 +292,14 @@ async def test_execution_commands_are_fenced_and_frozen_after_resolution(databas
     assert await runs.set_execution_commands(
         run.id, claimed.worker_token, setup_command='preparing', check_command='',
     )
-    commands = dict(setup_command='python -m pip install -r requirements.txt', check_command='python -m pytest')
+    commands = {'setup_command': 'python -m pip install -r requirements.txt', 'check_command': 'python -m pytest'}
     assert await runs.set_execution_commands(run.id, claimed.worker_token, **commands)
     assert await runs.set_execution_commands(run.id, claimed.worker_token, **commands)
     for changes in ({'setup_command': 'different'}, {'check_command': 'different'}, {'check_command': ''}):
         with pytest.raises(TaskError) as frozen:
             await runs.set_execution_commands(run.id, claimed.worker_token, **(commands | changes))
         assert frozen.value.status_code == 409
+    await expire_lease(database, run.id)
     recovered = await runs.recover(run.id)
     assert not await runs.set_execution_commands(
         run.id, claimed.worker_token, setup_command='late', check_command='late',
@@ -271,8 +368,11 @@ async def test_recovery_replaces_worker_token_and_requires_cleanup(database):
     run = await runs.create(task.id, make_request(task))
     old = await runs.claim()
     assert await runs.append_event(run.id, old.worker_token, 'assistant', {'text': 'Saved evidence'})
+    await expire_lease(database, run.id)
     recovered = await runs.recover(run.id)
     assert recovered.worker_token != old.worker_token
+    assert not await runs.renew_lease(run.id, old.worker_token)
+    assert await runs.renew_lease(run.id, recovered.worker_token)
     assert not await runs.set_model(run.id, old.worker_token, endpoint='https://old.example/v1', model='old')
     assert not await runs.append_event(run.id, old.worker_token, 'assistant', {'text': 'Stale evidence'})
     assert await runs.finish(run.id, old.worker_token, status='completed', cleanup_confirmed=True) is None
@@ -286,6 +386,47 @@ async def test_recovery_replaces_worker_token_and_requires_cleanup(database):
     texts = [event.payload.get('text') for event in interrupted.events]
     assert 'Saved evidence' in texts and 'Stale evidence' not in texts
     assert await runs.recover(run.id) is None
+
+
+async def test_unexpired_run_is_not_recovered_and_live_owner_can_renew(database):
+    runs = RunRepository(database)
+    task = await approved_task(database)
+    run = await runs.create(task.id, make_request(task))
+    claimed = await runs.claim()
+    async with database.session() as session:
+        before = await session.get(RunRow, run.id)
+        assert before.lease_expires_at is not None
+        initial_expiry = before.lease_expires_at
+
+    assert await runs.recover(run.id) is None
+    assert await runs.running(expired_only=True) == []
+    assert await runs.renew_lease(run.id, claimed.worker_token)
+    async with database.session() as session:
+        renewed = await session.get(RunRow, run.id)
+        assert renewed.worker_token == claimed.worker_token
+        assert renewed.lease_expires_at > initial_expiry
+    assert await runs.append_event(run.id, claimed.worker_token, 'assistant', {'text': 'Live owner'})
+
+
+async def test_expired_owner_cannot_renew_write_events_or_finish(database):
+    runs = RunRepository(database)
+    task = await approved_task(database)
+    run = await runs.create(task.id, make_request(task))
+    claimed = await runs.claim()
+    await expire_lease(database, run.id)
+
+    assert not await runs.renew_lease(run.id, claimed.worker_token)
+    assert not await runs.append_event(run.id, claimed.worker_token, 'assistant', {'text': 'Expired'})
+    assert not await runs.set_model(
+        run.id, claimed.worker_token, endpoint='https://expired.example/v1', model='expired',
+    )
+    assert await runs.finish(run.id, claimed.worker_token, status='completed', cleanup_confirmed=True) is None
+    assert (await runs.detail(task.id, run.id)).status == 'running'
+    assert [item.id for item in await runs.running(expired_only=True)] == [run.id]
+
+    recovered = await runs.recover(run.id)
+    assert recovered is not None and recovered.worker_token != claimed.worker_token
+    assert not await runs.renew_lease(run.id, claimed.worker_token)
 
 
 async def test_execution_evidence_redacts_credentials_and_preserves_patch(database):
@@ -420,6 +561,7 @@ async def test_runtime_configuration_is_fixed_and_cleanup_failure_stays_running(
     detail = await runs.detail(task.id, run.id)
     assert detail.status == 'running' and detail.finished_at is None and detail.error
     assert detail.image_id == 'sha256:fixed'
+    await expire_lease(database, run.id)
     replacement = await runs.recover(run.id)
     assert await runs.cancellation_requested(run.id, claimed.worker_token)
     assert not await runs.record_cleanup_error(run.id, claimed.worker_token)
@@ -450,14 +592,15 @@ async def test_live_check_evidence_survives_cancel_and_recovery(database):
     task = await approved_task(database)
     run = await runs.create(task.id, make_request(task))
     claimed = await runs.claim()
-    payload = _bounded_payload(dict(phase='baseline', command='python -m pytest',
-                                   exit_code=1, output='失败\\n' * 20000, truncated=False))
+    payload = _bounded_payload({'phase': 'baseline', 'command': 'python -m pytest',
+                                'exit_code': 1, 'output': '失败\\n' * 20000, 'truncated': False})
     expected = RunCheck.model_validate(payload)
     assert expected.truncated and expected.exit_code == 1
     await runs.append_event(run.id, claimed.worker_token, 'check', payload)
     live = await runs.detail(task.id, run.id)
     assert live.status == 'running' and live.checks == [expected]
     await runs.cancel(task.id, run.id)
+    await expire_lease(database, run.id)
     recovered = await runs.recover(run.id)
     ended = await runs.finish(run.id, recovered.worker_token,
                               status='interrupted', cleanup_confirmed=True)

@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { NButton } from 'naive-ui'
-import { cancelRun, createDelivery, createRun, getRun, listRuns, type RunDetail, type RunStatus, type RunSummary } from '../api/runs'
+import { cancelRun, createDelivery, createRun, getRunDetail, getRunProgress, listRuns, type RunDetail, type RunProgress, type RunStatus, type RunSummary } from '../api/runs'
 import { sessionToken, sessionVersion } from '../stores/session'
 import { formatDateTime } from '../lib/time'
 import { isConflict, isUnknownOutcome, messageOf } from '../lib/errors'
 import { createRequestGate } from '../lib/liveRequest'
+import { nextDiffLineCount, parsePatch, visibleDiffHunks, type DiffFile } from '../lib/patch'
+import { applyRunProgress, boundedEventDetail, buildRunTimeline, formatDuration, isActiveRunStatus, lastRunEventId, mergeRunSummary } from '../lib/runProgress'
 
 const props = defineProps<{ taskId: string; revision: number; goalVersion: number; approved: boolean }>()
 const emit = defineEmits<{ changed: []; active: [value: boolean] }>()
@@ -22,8 +24,7 @@ let sequence = 0
 let detailSequence = 0
 let timer: ReturnType<typeof setTimeout> | undefined
 const gate = createRequestGate(() => props.taskId)
-const activeStatus = (status: RunStatus) => status === 'queued' || status === 'running'
-const activeRun = computed(() => runs.value.find(run => activeStatus(run.status)))
+const activeRun = computed(() => runs.value.find(run => isActiveRunStatus(run.status)))
 const guarded = computed(() => !known.value || !!activeRun.value || uncertain.value || !!readError.value || !!busy.value)
 const labels: Record<RunStatus, string> = { queued: '排队中', running: '执行中', completed: '检查通过，待审阅', failed: '执行失败', blocked: '需要处理', exhausted: '已达执行上限', cancelled: '已取消', interrupted: '执行中断' }
 const tones: Record<RunStatus, string> = { queued: 'accent', running: 'accent', completed: 'success', failed: 'danger', blocked: 'warning', exhausted: 'warning', cancelled: 'muted', interrupted: 'warning' }
@@ -47,73 +48,57 @@ const environmentProjects = computed(() => {
 })
 const passedChecks = computed(() => detail.value?.checks.filter(entry => entry.exit_code === 0).length ?? 0)
 
-interface DiffLine { kind: 'add' | 'del' | 'ctx' | 'meta'; text: string; oldNo: number | null; newNo: number | null }
-interface DiffHunk { header: string; lines: DiffLine[] }
-interface DiffFile { path: string; meta: string; hunks: DiffHunk[]; add: number; del: number }
-
-// Unified-diff reader: it only re-shapes the patch the worker already produced.
-function parsePatch(patch: string): DiffFile[] {
-  const files: DiffFile[] = []
-  let file: DiffFile | null = null
-  let hunk: DiffHunk | null = null
-  let oldNo = 0
-  let newNo = 0
-  const start = (path: string): DiffFile => {
-    const item: DiffFile = { path, meta: '', hunks: [], add: 0, del: 0 }
-    files.push(item)
-    hunk = null
-    return item
-  }
-  for (const raw of patch.split('\n')) {
-    if (raw.startsWith('diff --git ')) {
-      const match = /^diff --git a\/(.+) b\/(.+)$/.exec(raw)
-      file = start(match ? match[2]! : raw.slice(11))
-      continue
-    }
-    if (raw.startsWith('--- ')) {
-      const path = raw.slice(4).trim().replace(/^[ab]\//, '')
-      if (path === '/dev/null') continue
-      if (!file || file.hunks.length || file.path !== path) file = start(path)
-      continue
-    }
-    if (raw.startsWith('+++ ')) {
-      if (!file) {
-        const path = raw.slice(4).trim().replace(/^[ab]\//, '')
-        if (path !== '/dev/null') file = start(path)
-      }
-      continue
-    }
-    if (!file) continue
-    if (raw.startsWith('@@')) {
-      const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw)
-      oldNo = match ? Number(match[1]) : 0
-      newNo = match ? Number(match[2]) : 0
-      hunk = { header: raw, lines: [] }
-      file.hunks.push(hunk)
-      continue
-    }
-    if (!hunk) {
-      // `index` lines carry blob hashes nobody reviews; keep mode and rename notes only.
-      const meta = raw.trim()
-      if (meta && !meta.startsWith('index ')) file.meta = file.meta ? `${file.meta} · ${meta}` : meta
-      continue
-    }
-    if (raw.startsWith('\\')) {
-      hunk.lines.push({ kind: 'meta', text: raw, oldNo: null, newNo: null })
-    } else if (raw.startsWith('+')) {
-      file.add += 1
-      hunk.lines.push({ kind: 'add', text: raw.slice(1), oldNo: null, newNo: newNo++ })
-    } else if (raw.startsWith('-')) {
-      file.del += 1
-      hunk.lines.push({ kind: 'del', text: raw.slice(1), oldNo: oldNo++, newNo: null })
-    } else if (raw.startsWith(' ')) {
-      hunk.lines.push({ kind: 'ctx', text: raw.slice(1), oldNo: oldNo++, newNo: newNo++ })
-    }
-  }
-  return files
-}
 const diffFiles = computed(() => parsePatch(detail.value?.patch ?? ''))
 const diffStats = computed(() => diffFiles.value.reduce((total, file) => ({ add: total.add + file.add, del: total.del + file.del }), { add: 0, del: 0 }))
+const timeline = computed(() => buildRunTimeline(detail.value?.events ?? [], detail.value?.status ?? 'queued'))
+const expandedFiles = ref<Set<string>>(new Set())
+const visibleLines = ref<Record<string, number>>({})
+const expandedEventDetails = ref<Set<string>>(new Set())
+const fileNavigationOpen = ref(false)
+const progressCursors = new Map<string, number>()
+
+function fileKey(index: number): string { return `${selectedId.value}:${index}` }
+function isFileExpanded(key: string): boolean { return expandedFiles.value.has(key) }
+function visibleHunks(file: DiffFile, key: string) {
+  return visibleDiffHunks(file, visibleLines.value[key] ?? Math.min(300, file.lineCount))
+}
+function toggleFile(key: string, lineCount: number): void {
+  const next = new Set(expandedFiles.value)
+  if (next.has(key)) next.delete(key)
+  else {
+    next.add(key)
+    if (visibleLines.value[key] === undefined) visibleLines.value = { ...visibleLines.value, [key]: Math.min(300, lineCount) }
+  }
+  expandedFiles.value = next
+}
+function showMoreLines(key: string, file: DiffFile): void {
+  visibleLines.value = { ...visibleLines.value, [key]: nextDiffLineCount(visibleLines.value[key] ?? 300, file.lineCount) }
+}
+async function jumpToFile(index: number): Promise<void> {
+  const key = fileKey(index)
+  const file = diffFiles.value[index]
+  if (!file) return
+  if (!expandedFiles.value.has(key)) toggleFile(key, file.lineCount)
+  await nextTick()
+  document.getElementById(`run-diff-${selectedId.value}-${index}`)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+}
+function toggleEventDetails(key: string, event: Event): void {
+  const next = new Set(expandedEventDetails.value)
+  if ((event.target as HTMLDetailsElement).open) next.add(key)
+  else next.delete(key)
+  expandedEventDetails.value = next
+}
+function toggleFileNavigation(event: Event): void {
+  fileNavigationOpen.value = (event.target as HTMLDetailsElement).open
+}
+function resetPatchView(): void {
+  expandedFiles.value = new Set()
+  visibleLines.value = {}
+  expandedEventDetails.value = new Set()
+  fileNavigationOpen.value = false
+}
+watch(() => [detail.value?.id, detail.value?.patch] as const, resetPatchView)
+function formatTokens(value: number | null): string { return value === null ? '未知' : value.toLocaleString('zh-CN') }
 function checkTone(exitCode: number | null): string {
   return exitCode === null ? 'muted' : exitCode === 0 ? 'success' : 'danger'
 }
@@ -123,17 +108,37 @@ function checkLabel(exitCode: number | null): string {
 function stop(): void { if (timer !== undefined) clearTimeout(timer); timer = undefined }
 function reset(): void {
   sequence++; detailSequence++; stop()
+  progressCursors.clear()
   gate.reset()
 }
 function schedule(): void {
   stop()
-  if (activeRun.value && !readError.value && !busy.value) timer = setTimeout(() => { void refresh() }, 2000)
+  if (
+    sessionToken.value && !readError.value && !busy.value
+    && (activeRun.value || detail.value?.delivery?.status === 'delivering')
+  ) {
+    timer = setTimeout(() => { void poll() }, 2000)
+  }
 }
 function merge(value: RunDetail): void {
-  if (value.task_id !== props.taskId || value.id !== selectedId.value) return
+  if (value.task_id !== props.taskId) return
   // A late read must not move a confirmed terminal state back to running.
-  if (detail.value?.id === value.id && !activeStatus(detail.value.status) && activeStatus(value.status)) return
+  if (value.id === selectedId.value && detail.value?.id === value.id && !isActiveRunStatus(detail.value.status) && isActiveRunStatus(value.status)) return
+  runs.value = mergeRunSummary(runs.value, value)
+  if (value.id !== selectedId.value) return
   detail.value = value
+  progressCursors.set(value.id, lastRunEventId(value.events))
+}
+function mergeProgress(value: RunProgress): void {
+  if (value.task_id !== props.taskId) return
+  if (value.id === selectedId.value && detail.value?.id === value.id && !isActiveRunStatus(detail.value.status) && isActiveRunStatus(value.status)) return
+  runs.value = mergeRunSummary(runs.value, value)
+  const cursor = Math.max(progressCursors.get(value.id) ?? 0, lastRunEventId(value.events))
+  progressCursors.set(value.id, cursor)
+  if (value.id === selectedId.value && detail.value?.id === value.id) {
+    detail.value = applyRunProgress(detail.value, value)
+    progressCursors.set(value.id, lastRunEventId(detail.value.events))
+  }
 }
 async function readSelected(): Promise<void> {
   const id = selectedId.value
@@ -141,17 +146,58 @@ async function readSelected(): Promise<void> {
   const ctx = gate.open()
   const order = ++detailSequence
   try {
-    const value = await getRun(ctx.id, id, ctx.controller.signal)
+    const value = await getRunDetail(ctx.id, id, ctx.controller.signal)
     if (ctx.current() && order === detailSequence && id === selectedId.value) merge(value)
   } catch (error) {
     if (ctx.current() && order === detailSequence) { readError.value = messageOf(error); stop() }
   } finally { gate.release(ctx.controller) }
+}
+async function poll(): Promise<void> {
+  stop()
+  const target = activeRun.value ?? (
+    detail.value?.delivery?.status === 'delivering' ? detail.value : null
+  )
+  if (!sessionToken.value || !target || readError.value || busy.value) return
+  const targetId = target.id
+  const readTerminalDetail = isActiveRunStatus(target.status)
+  const ctx = gate.open()
+  const order = ++detailSequence
+  try {
+    let after = selectedId.value === targetId && detail.value?.id === targetId
+      ? lastRunEventId(detail.value.events)
+      : progressCursors.get(targetId) ?? 0
+    while (true) {
+      const progress = await getRunProgress(ctx.id, targetId, after, ctx.controller.signal)
+      if (!ctx.current() || order !== detailSequence) return
+      mergeProgress(progress)
+      const nextAfter = Math.max(after, lastRunEventId(progress.events))
+      if (!isActiveRunStatus(progress.status)) {
+        if (readTerminalDetail && selectedId.value === targetId) {
+          // Only an execution transition needs the full detail (and its Patch).
+          const value = await getRunDetail(ctx.id, targetId, ctx.controller.signal)
+          if (ctx.current() && order === detailSequence && selectedId.value === targetId) merge(value)
+        }
+        if (progress.delivery?.status !== 'delivering') return
+      }
+      if (!progress.has_more_events) return
+      // A compliant non-empty page always advances. If a server is transiently
+      // inconsistent, yield to the normal timer instead of spinning forever.
+      if (nextAfter === after) return
+      after = nextAfter
+    }
+  } catch (error) {
+    if (ctx.current() && order === detailSequence) { readError.value = messageOf(error); stop() }
+  } finally {
+    gate.release(ctx.controller)
+    if (ctx.current() && order === detailSequence) schedule()
+  }
 }
 async function refresh(): Promise<void> {
   if (!sessionToken.value) return
   stop()
   const ctx = gate.open()
   const order = ++sequence
+  detailSequence++
   loading.value = true
   try {
     const values = await listRuns(ctx.id, ctx.controller.signal)
@@ -170,13 +216,19 @@ async function refresh(): Promise<void> {
   }
 }
 async function select(id: string): Promise<void> {
-  if (selectedId.value === id) return
+  if (selectedId.value === id || busy.value) return
+  sequence++; detailSequence++; stop()
+  gate.reset()
+  const epoch = gate.version()
+  loading.value = false
   selectedId.value = id
   detail.value = null
+  readError.value = ''
   await readSelected()
+  if (epoch === gate.version() && selectedId.value === id) schedule()
 }
 async function mutate(action: 'start' | 'cancel'): Promise<void> {
-  if (busy.value || (action === 'start' && !canStart.value) || (action === 'cancel' && (!detail.value || !activeStatus(detail.value.status)))) return
+  if (busy.value || (action === 'start' && !canStart.value) || (action === 'cancel' && (!detail.value || !isActiveRunStatus(detail.value.status)))) return
   const ctx = gate.open()
   const cancelId = detail.value?.id
   busy.value = action
@@ -209,14 +261,16 @@ async function mutate(action: 'start' | 'cancel'): Promise<void> {
   }
 }
 async function deliver(): Promise<void> {
-  if (busy.value || !detail.value || detail.value.status !== 'completed' || !detail.value.patch || detail.value.delivery) return
+  if (busy.value || !detail.value || detail.value.status !== 'completed' || !detail.value.patch) return
+  const existing = detail.value.delivery
+  if (existing && existing.status !== 'failed') return
   const ctx = gate.open()
   const runId = detail.value.id
   busy.value = 'delivery'
   actionError.value = ''
   sequence++; detailSequence++
   try {
-    const delivery = await createDelivery(ctx.id, runId, ctx.controller.signal)
+    const delivery = await createDelivery(ctx.id, runId, {}, ctx.controller.signal)
     if (!ctx.current() || detail.value?.id !== runId) return
     detail.value = { ...detail.value, delivery }
   } catch (error) {
@@ -229,7 +283,7 @@ async function deliver(): Promise<void> {
     await refresh()
   } finally {
     gate.release(ctx.controller)
-    if (ctx.current()) busy.value = null
+    if (ctx.current()) { busy.value = null; schedule() }
   }
 }
 function download(extension: 'patch' | 'json'): void {
@@ -245,7 +299,7 @@ watch(guarded, value => emit('active', value), { immediate: true, flush: 'sync' 
 watch(() => [props.taskId, sessionVersion()] as const, () => {
   reset()
   runs.value = []; detail.value = null; selectedId.value = ''; known.value = false
-  readError.value = ''; actionError.value = ''; uncertain.value = false; busy.value = null
+  readError.value = ''; actionError.value = ''; uncertain.value = false; busy.value = null; loading.value = false
   void refresh()
 }, { immediate: true, flush: 'sync' })
 onBeforeUnmount(() => { reset(); emit('active', false) })
@@ -256,7 +310,7 @@ onBeforeUnmount(() => { reset(); emit('active', false) })
     <header class="panel-header">
       <h2 id="run-heading">执行</h2>
       <div class="panel-actions">
-        <NButton v-if="detail && activeStatus(detail.status)" size="small" :disabled="detail.cancel_requested || !!busy" :loading="busy === 'cancel'" @click="mutate('cancel')">取消执行</NButton>
+        <NButton v-if="detail && isActiveRunStatus(detail.status)" size="small" :disabled="detail.cancel_requested || !!busy" :loading="busy === 'cancel'" @click="mutate('cancel')">取消执行</NButton>
         <NButton v-else-if="approved && !activeRun" size="small" :type="runs.length ? 'default' : 'primary'" :disabled="!canStart" :loading="busy === 'start'" @click="mutate('start')">{{ runs.length ? '重新执行' : '开始执行' }}</NButton>
         <NButton size="small" quaternary :disabled="!!busy" :loading="loading" @click="refresh">刷新</NButton>
       </div>
@@ -271,19 +325,54 @@ onBeforeUnmount(() => { reset(); emit('active', false) })
 
     <p v-if="known && !runs.length" class="empty-note">还没有执行记录。</p>
     <nav v-if="runs.length > 1" class="run-list" aria-label="执行记录">
-      <button v-for="run in runs" :key="run.id" type="button" :aria-pressed="selectedId === run.id" @click="select(run.id)">
-        <span class="status" :data-tone="tones[run.status]">{{ run.cancel_requested && activeStatus(run.status) ? '正在停止' : labels[run.status] }}</span>
+      <button v-for="run in runs" :key="run.id" type="button" :disabled="!!busy" :aria-pressed="selectedId === run.id" @click="select(run.id)">
+        <span class="status" :data-tone="tones[run.status]">{{ run.cancel_requested && isActiveRunStatus(run.status) ? '正在停止' : labels[run.status] }}</span>
         <span class="run-when"><span class="ident">v{{ run.goal_version }}</span>{{ formatDateTime(run.created_at) }}</span>
       </button>
     </nav>
 
     <article v-if="detail" class="run-detail" aria-label="选中执行的详情">
       <header class="detail-header">
-        <h3>{{ detail.cancel_requested && activeStatus(detail.status) ? '正在停止' : labels[detail.status] }}</h3>
+        <h3>{{ detail.cancel_requested && isActiveRunStatus(detail.status) ? '正在停止' : labels[detail.status] }}</h3>
         <span class="detail-meta"><span class="ident">v{{ detail.goal_version }}</span>{{ detail.started_at ? formatDateTime(detail.started_at) : '尚未开始' }}</span>
       </header>
-      <p v-if="activeStatus(detail.status)" class="panel-note">离开页面后任务仍会继续。取消后，请等待状态更新。</p>
+      <p v-if="isActiveRunStatus(detail.status)" class="panel-note">离开页面后任务仍会继续。取消后，请等待状态更新。</p>
       <p v-if="detail.error" class="notice is-warning" role="alert">{{ detail.error }}</p>
+
+      <section class="review-block progress-block" aria-labelledby="progress-title">
+        <div class="block-header">
+          <h4 id="progress-title">实时执行进度</h4>
+          <span class="block-meta num">{{ detail.events.length }} 条事件</span>
+        </div>
+        <div class="progress-summary">
+          <div><span>当前阶段</span><strong>{{ timeline.phase }}</strong></div>
+          <div><span>轮次</span><strong class="num">{{ timeline.round === null ? '未知' : timeline.round }} / {{ timeline.maxRounds }}</strong></div>
+          <div><span>累计输入</span><strong class="num">{{ formatTokens(timeline.promptTokens) }} <small>Token</small></strong></div>
+        </div>
+        <p class="token-summary num">
+          Token 汇总（已上报）：输入 {{ formatTokens(timeline.promptTokens) }} · 输出 {{ formatTokens(timeline.completionTokens) }} · 合计 {{ formatTokens(timeline.totalTokens) }}
+        </p>
+        <p v-if="!timeline.entries.length" class="muted">执行事件到达后，工具调用、检查结果和 Token 用量会显示在这里。</p>
+        <ol v-else class="run-timeline">
+          <li v-for="entry in timeline.entries" :key="entry.key" class="timeline-event">
+            <div class="timeline-event-head">
+              <strong>{{ entry.title }}</strong>
+              <span v-if="entry.round !== null" class="event-round">第 {{ entry.round }} 轮</span>
+              <time :datetime="entry.event.created_at">{{ formatDateTime(entry.event.created_at) }}</time>
+            </div>
+            <div v-if="entry.status || entry.path || entry.durationMs !== null || entry.usage" class="timeline-event-meta">
+              <span v-if="entry.status" class="status" :data-tone="entry.tone">{{ entry.status }}</span>
+              <code v-if="entry.path" class="event-path">{{ entry.path }}</code>
+              <span v-if="entry.durationMs !== null || entry.kind === 'tool_result'">{{ formatDuration(entry.durationMs) }}</span>
+              <span v-if="entry.kind === 'assistant' && entry.usage">本轮输入 {{ formatTokens(entry.usage?.prompt_tokens ?? null) }} · 输出 {{ formatTokens(entry.usage?.completion_tokens ?? null) }}</span>
+            </div>
+            <details v-if="entry.hasDetail" class="event-details" :open="expandedEventDetails.has(entry.key)" @toggle="toggleEventDetails(entry.key, $event)">
+              <summary>查看有界详情</summary>
+              <pre v-if="expandedEventDetails.has(entry.key)">{{ boundedEventDetail(entry.event.payload) }}</pre>
+            </details>
+          </li>
+        </ol>
+      </section>
 
       <section class="review-block" aria-labelledby="patch-title">
         <div class="block-header">
@@ -291,25 +380,41 @@ onBeforeUnmount(() => { reset(); emit('active', false) })
           <span v-if="diffFiles.length" class="diff-stats"><span class="add">+{{ diffStats.add }}</span><span class="del">−{{ diffStats.del }}</span></span>
           <NButton size="small" quaternary :disabled="!detail.patch" @click="download('patch')">下载补丁</NButton>
         </div>
+        <details v-if="diffFiles.length" class="diff-navigation" :open="fileNavigationOpen" @toggle="toggleFileNavigation">
+          <summary>文件导航（{{ diffFiles.length }}）</summary>
+          <nav v-if="fileNavigationOpen" aria-label="跳转到补丁文件">
+            <button v-for="(file, index) in diffFiles" :key="fileKey(index)" type="button" @click="jumpToFile(index)">
+              <span>{{ file.path }}</span><span v-if="file.binary">二进制</span><span v-else>+{{ file.add }} / −{{ file.del }}</span>
+            </button>
+          </nav>
+        </details>
         <div v-if="diffFiles.length" class="diff" tabindex="0" aria-label="代码变更补丁">
-          <section v-for="file in diffFiles" :key="file.path" class="diff-file">
-            <header class="diff-file-head">
+          <section v-for="(file, fileIndex) in diffFiles" :id="`run-diff-${selectedId}-${fileIndex}`" :key="fileKey(fileIndex)" class="diff-file">
+            <button type="button" class="diff-file-head" :aria-expanded="isFileExpanded(fileKey(fileIndex))" :aria-controls="`run-diff-body-${selectedId}-${fileIndex}`" @click="toggleFile(fileKey(fileIndex), file.lineCount)">
               <span class="diff-path">{{ file.path }}</span>
               <span class="diff-stats"><span class="add">+{{ file.add }}</span><span class="del">−{{ file.del }}</span></span>
-            </header>
-            <p v-if="file.meta" class="diff-meta">{{ file.meta }}</p>
-            <section v-for="(hunk, hunkIndex) in file.hunks" :key="hunkIndex" class="diff-hunk">
-              <p class="diff-hunk-head">{{ hunk.header }}</p>
-              <div v-for="(line, lineIndex) in hunk.lines" :key="lineIndex" class="diff-line" :class="line.kind">
-                <span class="diff-gutter">
-                  <span class="diff-no">{{ line.oldNo ?? '' }}</span>
-                  <span class="diff-no">{{ line.newNo ?? '' }}</span>
-                  <span class="diff-no diff-no-compact">{{ line.newNo ?? line.oldNo ?? '' }}</span>
-                  <span class="diff-sign">{{ line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : line.kind === 'ctx' ? ' ' : '' }}</span>
-                </span>
-                <code class="diff-code">{{ line.text }}</code>
+              <span class="diff-fold">{{ isFileExpanded(fileKey(fileIndex)) ? '收起' : file.binary ? '查看信息' : '展开' }}</span>
+            </button>
+            <div v-if="isFileExpanded(fileKey(fileIndex))" :id="`run-diff-body-${selectedId}-${fileIndex}`" class="diff-file-body">
+              <p v-if="file.meta" class="diff-meta">{{ file.meta }}</p>
+              <p v-if="file.binary" class="diff-binary">二进制文件没有可逐行展示的内容；完整数据保留在下载的补丁中。</p>
+              <section v-for="(hunk, hunkIndex) in visibleHunks(file, fileKey(fileIndex))" :key="hunkIndex" class="diff-hunk">
+                <p class="diff-hunk-head">{{ hunk.header }}</p>
+                <div v-for="(line, lineIndex) in hunk.lines" :key="lineIndex" class="diff-line" :class="line.kind">
+                  <span class="diff-gutter">
+                    <span class="diff-no">{{ line.oldNo ?? '' }}</span>
+                    <span class="diff-no">{{ line.newNo ?? '' }}</span>
+                    <span class="diff-no diff-no-compact">{{ line.newNo ?? line.oldNo ?? '' }}</span>
+                    <span class="diff-sign">{{ line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : line.kind === 'ctx' ? ' ' : '' }}</span>
+                  </span>
+                  <code class="diff-code">{{ line.text }}</code>
+                </div>
+              </section>
+              <div v-if="(visibleLines[fileKey(fileIndex)] ?? 300) < file.lineCount" class="diff-more">
+                <NButton size="small" quaternary @click="showMoreLines(fileKey(fileIndex), file)">继续显示 {{ Math.min(300, file.lineCount - (visibleLines[fileKey(fileIndex)] ?? 300)) }} 行</NButton>
+                <span class="num">已显示 {{ visibleLines[fileKey(fileIndex)] ?? 300 }} / {{ file.lineCount }} 行</span>
               </div>
-            </section>
+            </div>
           </section>
         </div>
         <p v-else class="muted">暂无可展示的代码变更，请结合执行报告查看原因。</p>
@@ -367,11 +472,26 @@ onBeforeUnmount(() => { reset(); emit('active', false) })
         <div class="block-header"><h4 id="delivery-title">交付到修复分支</h4></div>
         <p class="muted">推送到你的 GitHub 仓库中的独立修复分支。默认分支不会改变，合并由你在 GitHub 上完成。</p>
         <template v-if="detail.delivery">
+          <p v-if="detail.delivery.status === 'delivering'" class="panel-note" role="status">
+            正在创建 Commit 并推送到固定修复分支。离开页面后交付仍会继续，这里将自动更新结果。
+          </p>
+          <div v-else-if="detail.delivery.status === 'failed'" class="notice is-warning" role="alert">
+            交付失败：{{ detail.delivery.error || '结果未知，请手动重试以核对同一分支。' }}
+          </div>
           <dl>
-            <dt>分支</dt><dd><a :href="detail.delivery.branch_url" target="_blank" rel="noopener noreferrer">{{ detail.delivery.branch }}</a></dd>
-            <dt>Commit</dt><dd><code>{{ detail.delivery.commit_sha }}</code></dd>
+            <dt>分支</dt>
+            <dd>
+              <a v-if="detail.delivery.branch_url" :href="detail.delivery.branch_url" target="_blank" rel="noopener noreferrer">{{ detail.delivery.branch }}</a>
+              <code v-else>{{ detail.delivery.branch }}</code>
+            </dd>
+            <dt>Commit 信息</dt><dd><code>{{ detail.delivery.commit_message }}</code></dd>
+            <template v-if="detail.delivery.commit_sha">
+              <dt>Commit</dt><dd><code>{{ detail.delivery.commit_sha }}</code></dd>
+            </template>
           </dl>
-          <NButton tag="a" :href="detail.delivery.compare_url" target="_blank" rel="noopener noreferrer" type="primary">在 GitHub 审阅变更</NButton>
+          <NButton v-if="detail.delivery.status === 'completed' && detail.delivery.compare_url" tag="a" :href="detail.delivery.compare_url" target="_blank" rel="noopener noreferrer" type="primary">在 GitHub 审阅变更</NButton>
+          <NButton v-else-if="detail.delivery.status === 'failed'" type="primary" :disabled="!!busy" :loading="busy === 'delivery'" @click="deliver">重试提交同一分支</NButton>
+          <NButton v-else type="primary" loading disabled>正在提交修复分支</NButton>
         </template>
         <div v-else class="delivery-actions">
           <NButton type="primary" :disabled="detail.status !== 'completed' || !detail.patch || !!busy" :loading="busy === 'delivery'" @click="deliver">提交修复分支</NButton>
@@ -380,16 +500,14 @@ onBeforeUnmount(() => { reset(); emit('active', false) })
       </section>
 
       <details class="run-raw">
-        <summary>执行信息与日志</summary>
+        <summary>执行信息</summary>
         <dl>
           <dt>执行编号</dt><dd><code>{{ detail.id }}</code></dd>
           <dt>方案版本</dt><dd><span class="ident">v{{ detail.goal_version }}</span></dd>
           <dt>运行镜像</dt><dd>{{ detail.image }} / {{ detail.image_id || '尚未准备' }}</dd>
           <dt>开始 / 结束</dt><dd class="num">{{ detail.started_at ? formatDateTime(detail.started_at) : '尚未开始' }} / {{ detail.finished_at ? formatDateTime(detail.finished_at) : '尚未结束' }}</dd>
         </dl>
-        <div class="raw-actions"><NButton size="small" @click="download('json')">下载执行记录</NButton></div>
-        <h5>执行日志（{{ detail.events.length }} 条）</h5>
-        <ol class="events"><li v-for="event in detail.events" :key="event.id"><strong>#{{ event.id }} · {{ event.kind }}</strong> · {{ formatDateTime(event.created_at) }}<span v-if="event.payload.call_id" class="run-id">调用编号：{{ event.payload.call_id }}</span><pre>{{ JSON.stringify(event.payload, null, 2) }}</pre></li></ol>
+        <div class="raw-actions"><NButton size="small" @click="download('json')">下载完整执行记录（含事件 JSON）</NButton></div>
       </details>
     </article>
   </section>
@@ -422,18 +540,47 @@ h3 { margin: 0; font-size: 15px; font-weight: 500; }
 h4 { margin: 0; font-size: 13px; font-weight: 500; color: var(--text-secondary); letter-spacing: .01em; }
 .block-meta { color: var(--text-muted); font-size: 12px; }
 h5 { margin: 16px 0 8px; font-size: 13px; font-weight: 500; }
+.progress-summary { display: grid; grid-template-columns: minmax(0, 2fr) minmax(100px, 1fr) minmax(120px, 1fr); gap: 12px; padding: 12px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--bg); }
+.progress-summary div > span { display: block; margin-bottom: 4px; color: var(--text-muted); font-size: 11px; }
+.progress-summary strong { font-size: 13px; font-weight: 500; }
+.progress-summary small { color: var(--text-muted); font-size: 10px; font-weight: 400; }
+.token-summary { margin: 8px 0 0; color: var(--text-secondary); font-size: 12px; }
+.run-timeline { list-style: none; margin: 12px 0 0; padding: 0 0 0 12px; border-left: 1px solid var(--border); }
+.timeline-event { position: relative; padding: 10px 0 10px 12px; }
+.timeline-event::before { content: ''; position: absolute; left: -16px; top: 17px; width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
+.timeline-event + .timeline-event { border-top: 1px solid var(--border-soft); }
+.timeline-event-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 10px; font-size: 12px; }
+.timeline-event-head strong { color: var(--text-secondary); font-weight: 500; }
+.timeline-event-head time { margin-left: auto; color: var(--text-muted); font-size: 11px; }
+.event-round { color: var(--text-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.timeline-event-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 6px; color: var(--text-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.event-path { padding: 2px 6px; border-radius: 4px; background: var(--surface-hover); color: var(--text-secondary); font-size: 11px; }
+.event-details { margin-top: 6px; }
+.event-details > summary { width: max-content; cursor: pointer; color: var(--text-muted); font-size: 11px; }
+.event-details > pre { margin-top: 6px; max-height: 240px; }
 
 /* The diff is the one place on the screen where color carries meaning. */
 .diff-stats { display: inline-flex; align-items: center; gap: 8px; font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
 .diff-stats .add { color: var(--success-text); }
 .diff-stats .del { color: var(--danger-text); }
+.diff-navigation { margin-bottom: 8px; border: 1px solid var(--border-soft); border-radius: 8px; }
+.diff-navigation > summary { padding: 8px 12px; cursor: pointer; color: var(--text-secondary); font-size: 12px; }
+.diff-navigation > nav { max-height: 280px; overflow-y: auto; padding: 4px; border-top: 1px solid var(--border-soft); }
+.diff-navigation button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 6px 8px; border: 0; border-radius: 4px; background: none; color: var(--text-secondary); font: inherit; font-size: 11px; text-align: left; cursor: pointer; }
+.diff-navigation button:hover { background: var(--surface-hover); }
+.diff-navigation button > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.diff-navigation button > :last-child { margin-left: auto; flex: none; color: var(--text-muted); font-family: var(--font-mono); }
 .diff { max-height: 640px; overflow: auto; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--surface); font-size: 12px; line-height: 20px; }
 .diff:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .diff-file + .diff-file { border-top: 1px solid var(--border); }
-.diff-file-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--surface-hover); }
-.diff-file-head > :last-child { margin-left: auto; }
-.diff-path { font-family: var(--font-mono); font-size: 12px; color: var(--text); }
+.diff-file-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 12px; border: 0; background: var(--surface-hover); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.diff-file-head:hover { background: var(--border-soft); }
+.diff-path { min-width: 0; flex: 1; font-family: var(--font-mono); font-size: 12px; color: var(--text); }
+.diff-fold { flex: none; color: var(--text-muted); font-size: 11px; }
+.diff-file-body { border-top: 1px solid var(--border-soft); }
 .diff-meta { margin: 0; padding: 4px 12px; color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; white-space: pre-wrap; }
+.diff-binary { margin: 0; padding: 12px; color: var(--text-muted); font-size: 12px; }
+.diff-more { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px 12px; padding: 8px 12px; border-top: 1px solid var(--border-soft); color: var(--text-muted); font-size: 11px; }
 .diff-hunk-head { margin: 0; padding: 4px 12px; border-top: 1px solid var(--border-soft); color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; white-space: pre; }
 .diff-line { display: grid; grid-template-columns: 88px minmax(0, 1fr); width: max-content; min-width: 100%; }
 .diff-gutter { display: grid; grid-template-columns: 32px 32px 24px; align-items: center; color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; text-align: right; }
@@ -467,9 +614,6 @@ dd code { font-size: 11px; color: var(--text-secondary); }
 .run-raw { margin-top: 24px; border-top: 1px solid var(--border-soft); }
 .run-raw > summary { padding: 12px 0; }
 .raw-actions { margin-top: 12px; }
-.events { padding-left: 16px; margin: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
-.events li { margin-bottom: 12px; }
-.run-id { display: block; margin-top: 4px; color: var(--text-muted); }
 .report-body { padding: 12px 16px; border-radius: 8px; background: var(--bg); font-size: 13px; line-height: 1.75; white-space: pre-wrap; }
 pre { padding: 12px; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-height: 360px; overflow-y: auto; border-radius: 8px; background: var(--surface-hover); font-size: 12px; line-height: 1.6; }
 .muted { color: var(--text-muted); font-size: 12px; line-height: 1.7; }
@@ -481,6 +625,11 @@ pre { padding: 12px; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; 
   .check-record > summary { grid-template-columns: minmax(0, 1fr) auto; }
   .check-phase { display: none; }
   .check-record > pre { margin-left: 0; }
+  .progress-summary { grid-template-columns: 1fr 1fr; }
+  .progress-summary > div:first-child { grid-column: 1 / -1; }
+  .timeline-event-head time { width: 100%; margin-left: 0; }
+  .diff-file-head { flex-wrap: wrap; }
+  .diff-path { flex-basis: 100%; }
   /* A phone reads better with wrapped lines than with sideways scrolling. */
   .diff-line { grid-template-columns: 40px minmax(0, 1fr); width: auto; min-width: 0; }
   .diff-code { white-space: pre-wrap; overflow-wrap: anywhere; }

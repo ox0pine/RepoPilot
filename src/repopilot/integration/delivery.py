@@ -8,7 +8,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from repopilot.domain.runs import RunDelivery
+from repopilot.domain.runs import CreateDeliveryRequest, RunDelivery
 from repopilot.domain.tasks import TaskError
 from repopilot.execution.git import (
     GitHubGitCredentials,
@@ -84,11 +84,40 @@ class DeliveryService:
         self.repository = repository
         self.settings = settings
         self.transport = transport
+        self._tasks: dict[asyncio.Task[None], DeliveryClaim] = {}
 
-    async def create(self, task_id, run_id) -> RunDelivery:
-        claimed = await self.repository.claim(task_id, run_id)
+    async def create(
+        self, task_id, run_id, payload: CreateDeliveryRequest | None = None,
+    ) -> RunDelivery:
+        # The lease and fixed templates commit before any credential, network or Git work.
+        claimed = await self.repository.claim(task_id, run_id, payload)
         if isinstance(claimed, RunDelivery):
             return claimed
+        task = asyncio.create_task(self._execute(claimed))
+        self._tasks[task] = claimed
+        task.add_done_callback(self._task_done)
+        return RunDelivery(
+            status='delivering', branch=claimed.branch, commit_message=claimed.commit_message,
+            created_at=claimed.created_at,
+        )
+
+    def _task_done(self, task: asyncio.Task[None]) -> None:
+        self._tasks.pop(task, None)
+
+    async def close(self) -> None:
+        """Cancel every operation and persist its retryable failure before DB shutdown."""
+        tasks = tuple(self._tasks.items())
+        for task, _ in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*(task for task, _ in tasks), return_exceptions=True)
+            # Cancellation before a coroutine's first step cannot run its except block.
+            for _, claim in tasks:
+                await self.repository.fail(
+                    claim, '交付因服务关闭而中断，请重试以核对同一分支',
+                )
+
+    async def _execute(self, claimed: DeliveryClaim) -> None:
         try:
             saved = await self.settings.load()
             token = saved.api_token.get_secret_value()
@@ -98,43 +127,37 @@ class DeliveryService:
                 api_token=token, private_key=saved.private_key.get_secret_value(),
             )
             result = await self._deliver(claimed, credentials)
-            return await self.repository.complete(claimed, **result)
+            await self.repository.complete(claimed, **result)
         except GitHubEncryptionUnavailableError:
-            error = TaskError(503, 'GitHub 凭据加密主密钥不可用，请检查服务配置')
-            await self.repository.fail(claimed, error.detail)
-            raise error from None
+            await self.repository.fail(claimed, 'GitHub 凭据加密主密钥不可用，请检查服务配置')
         except TaskError as error:
             await self.repository.fail(claimed, error.detail)
-            raise
         except (SettingsStorageError, GitOperationError):
             await self.repository.fail(claimed, '无法读取或使用已保存的 GitHub 凭据')
-            raise TaskError(503, '无法读取或使用已保存的 GitHub 凭据') from None
         except httpx.RequestError:
-            await self.repository.fail(claimed, 'GitHub 网络结果未知')
-            raise TaskError(502, '无法连接 GitHub；结果可能未知，请重新提交以核对同一分支') from None
+            await self.repository.fail(claimed, 'GitHub 网络结果未知，请重试以核对同一分支')
         except asyncio.CancelledError:
-            # Client cancellation must not leave the Run locked until lease expiry.
-            await asyncio.shield(self.repository.fail(claimed, '修复分支提交已取消'))
+            # Shutdown must leave a durable terminal state rather than a stale lease.
+            await asyncio.shield(self.repository.fail(
+                claimed, '交付因服务关闭而中断，请重试以核对同一分支',
+            ))
             raise
-        except Exception:  # noqa: BLE001 - release the lease without leaking upstream errors
-            error = TaskError(502, '修复分支提交失败，请稍后重试')
-            await self.repository.fail(claimed, error.detail)
-            raise error from None
+        except Exception:  # noqa: BLE001 - never leak upstream exception text into task results
+            await self.repository.fail(claimed, '修复分支提交失败，请稍后重试')
 
     async def _deliver(self, claim: DeliveryClaim, credentials: GitHubGitCredentials) -> dict:
         owner, repository = _coordinates(claim.source.repository_url)
         async with github_http.client(
             self.transport, timeout=20, token=credentials.api_token,
         ) as client:
-            user_response, repo_response = await asyncio.gather(
-                client.get('/user'), client.get(f'/repos/{owner}/{repository}'),
-            )
-            _github_status(user_response)
+            repo_response = await client.get(f'/repos/{owner}/{repository}')
             _github_status(repo_response)
-            user, metadata = _json_object(user_response), _json_object(repo_response)
-            login, default_branch = user.get('login'), metadata.get('default_branch')
-            if not isinstance(login, str) or login.lower() != owner.lower():
-                raise TaskError(409, '只能向当前 GitHub token 所属用户自己的仓库提交修复分支')
+            metadata = _json_object(repo_response)
+            default_branch = metadata.get('default_branch')
+            permissions = metadata.get('permissions')
+            push_allowed = permissions.get('push') if isinstance(permissions, dict) else None
+            if push_allowed is not True:
+                raise TaskError(422, 'GitHub token 没有该仓库的 Contents 写权限，无法提交修复分支')
             if not isinstance(default_branch, str) or not default_branch:
                 raise TaskError(502, 'GitHub 仓库响应缺少默认分支')
 
@@ -166,7 +189,10 @@ class DeliveryService:
                     'GIT_AUTHOR_DATE': claim.finished_at.isoformat(),
                     'GIT_COMMITTER_DATE': claim.finished_at.isoformat(),
                 }
-                await _git('commit', '--quiet', '--no-verify', '-m', f'RepoPilot Run {claim.run_id}', cwd=root, environment=commit_environment)
+                await _git(
+                    'commit', '--quiet', '--no-verify', '--cleanup=verbatim',
+                    '-m', claim.commit_message, cwd=root, environment=commit_environment,
+                )
                 _, commit_sha = await _git('rev-parse', 'HEAD', cwd=root, environment=auth.environment)
                 if re.fullmatch(r'[0-9a-f]{40}', commit_sha) is None:
                     raise TaskError(502, 'Git 未返回有效的交付 commit')
