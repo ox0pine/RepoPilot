@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
+from importlib import resources
 from uuid import UUID
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, Integer, Text, text as sql_text
-from sqlalchemy.dialects.postgresql import JSONB, UUID as PostgreSQLUUID, insert
+from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, Integer, Text
+from sqlalchemy import text as sql_text
+from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -14,6 +18,124 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from repopilot.domain.settings import ModelSettings
+
+_INITIAL_TABLES = frozenset({
+    "model_settings",
+    "github_settings",
+    "tasks",
+    "task_goals",
+    "task_messages",
+    "runs",
+    "run_events",
+    "run_deliveries",
+})
+_MIGRATION_NAME = re.compile(r"([0-9]{4})(?:_[a-z0-9_]+)?\.sql")
+_DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+_SCHEMA_MIGRATIONS_DDL = """
+CREATE TABLE schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT clock_timestamp()
+)
+"""
+
+
+def _load_migrations() -> list[tuple[int, str, str]]:
+    migrations = []
+    root = resources.files("repopilot.persistence").joinpath("migrations")
+    for resource in root.iterdir():
+        if not resource.is_file() or not resource.name.endswith(".sql"):
+            continue
+        match = _MIGRATION_NAME.fullmatch(resource.name)
+        if match is None:
+            raise RuntimeError(f"Invalid schema migration filename: {resource.name}")
+        migrations.append((int(match.group(1)), resource.name, resource.read_text(encoding="utf-8")))
+
+    migrations.sort(key=lambda migration: migration[0])
+    versions = [migration[0] for migration in migrations]
+    if not migrations or versions != list(range(1, len(migrations) + 1)):
+        raise RuntimeError("Schema migrations must have unique, contiguous versions starting at 0001")
+    return migrations
+
+
+def _migration_statements(script: str) -> list[str]:
+    """Split PostgreSQL SQL without splitting strings, comments, or dollar-quoted bodies."""
+    statements = []
+    start = 0
+    position = 0
+    quote = None
+    escape_backslashes = False
+    dollar_quote = None
+    block_comment_depth = 0
+    line_comment = False
+
+    while position < len(script):
+        char = script[position]
+        pair = script[position:position + 2]
+        if line_comment:
+            if char == "\n":
+                line_comment = False
+        elif block_comment_depth:
+            if pair == "/*":
+                block_comment_depth += 1
+                position += 2
+                continue
+            if pair == "*/":
+                block_comment_depth -= 1
+                position += 2
+                continue
+        elif dollar_quote is not None:
+            if script.startswith(dollar_quote, position):
+                position += len(dollar_quote)
+                dollar_quote = None
+                continue
+        elif quote is not None:
+            if escape_backslashes and char == "\\":
+                position += 2
+                continue
+            if char == quote:
+                if script.startswith(quote * 2, position):
+                    position += 2
+                    continue
+                quote = None
+        else:
+            if pair == "--":
+                line_comment = True
+                position += 2
+                continue
+            if pair == "/*":
+                block_comment_depth = 1
+                position += 2
+                continue
+            if char in {"'", '"'}:
+                quote = char
+                escape_backslashes = (
+                    char == "'"
+                    and position > 0
+                    and script[position - 1] in "eE"
+                    and (
+                        position == 1
+                        or not (script[position - 2].isalnum() or script[position - 2] in "_$")
+                    )
+                )
+            elif char == "$":
+                match = _DOLLAR_QUOTE.match(script, position)
+                if match is not None:
+                    dollar_quote = match.group(0)
+                    position = match.end()
+                    continue
+            elif char == ";":
+                statement = script[start:position].strip()
+                if statement:
+                    statements.append(statement)
+                start = position + 1
+        position += 1
+
+    if quote is not None or dollar_quote is not None or block_comment_depth:
+        raise ValueError("Unterminated quote or comment in schema migration")
+    statement = script[start:].strip()
+    if statement:
+        statements.append(statement)
+    return statements
 
 
 class Base(DeclarativeBase):
@@ -28,6 +150,9 @@ class ModelSettingsRow(Base):
     base_url: Mapped[str] = mapped_column(Text, nullable=False)
     model: Mapped[str] = mapped_column(Text, nullable=False)
     api_key: Mapped[str] = mapped_column(Text, nullable=False)
+    executor_base_url: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    executor_model: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    executor_api_key: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
 
 
 class GitHubSettingsRow(Base):
@@ -72,9 +197,18 @@ class TaskRow(Base):
     last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=sql_text("clock_timestamp()"))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=sql_text("clock_timestamp()"))
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 Index("tasks_recent", TaskRow.updated_at.desc(), TaskRow.id.desc())
+Index(
+    "tasks_active_recent", TaskRow.updated_at.desc(), TaskRow.id.desc(),
+    postgresql_where=TaskRow.archived_at.is_(None),
+)
+Index(
+    "tasks_archived_recent", TaskRow.updated_at.desc(), TaskRow.id.desc(),
+    postgresql_where=TaskRow.archived_at.is_not(None),
+)
 
 
 class TaskGoalRow(Base):
@@ -110,17 +244,73 @@ class Database:
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def initialize(self) -> None:
-        # Register execution and delivery tables for direct database and worker initialization.
-        from repopilot.persistence.runs import RunEventRow, RunRow  # noqa: F401
-        from repopilot.persistence.deliveries import RunDeliveryRow  # noqa: F401
         defaults = ModelSettings()
+        migrations = _load_migrations()
         async with self.engine.begin() as connection:
-            # Serialize schema bootstrap across API workers sharing the database.
+            # The same lock serializes baseline detection, DDL, and migration history writes.
             await connection.execute(sql_text("SELECT pg_advisory_xact_lock(721804629)"))
-            await connection.run_sync(Base.metadata.create_all)
+            migration_table_exists = await connection.scalar(sql_text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_tables
+                    WHERE schemaname = current_schema() AND tablename = 'schema_migrations'
+                )
+            """))
+            existing_tables = set()
+            if not migration_table_exists:
+                result = await connection.execute(sql_text("""
+                    SELECT tablename FROM pg_catalog.pg_tables
+                    WHERE schemaname = current_schema()
+                """))
+                existing_tables = {row[0] for row in result.all()}
+                await connection.exec_driver_sql(_SCHEMA_MIGRATIONS_DDL)
+
+            result = await connection.execute(
+                sql_text("SELECT version FROM schema_migrations ORDER BY version")
+            )
+            applied = {row[0] for row in result.all()}
+            if not migration_table_exists and existing_tables:
+                if existing_tables != _INITIAL_TABLES:
+                    raise RuntimeError(
+                        "Cannot initialize schema migrations: existing tables do not match 0001"
+                    )
+                await connection.execute(
+                    sql_text("INSERT INTO schema_migrations (version) VALUES (1)")
+                )
+                applied.add(1)
+
+            known_versions = {version for version, _, _ in migrations}
+            if unknown := applied - known_versions:
+                raise RuntimeError(f"Database has unknown schema migrations: {sorted(unknown)}")
+            if applied:
+                expected = {
+                    version for version, _, _ in migrations if version <= max(applied)
+                }
+                if applied != expected:
+                    raise RuntimeError("Database schema migration history has gaps")
+
+            for version, name, script in migrations:
+                if version in applied:
+                    continue
+                try:
+                    statements = _migration_statements(script)
+                except ValueError as error:
+                    raise ValueError(f"Invalid schema migration {name}: {error}") from error
+                if not statements:
+                    raise ValueError(f"Schema migration {name} contains no SQL")
+                for statement in statements:
+                    await connection.exec_driver_sql(statement)
+                await connection.execute(
+                    sql_text("INSERT INTO schema_migrations (version) VALUES (:version)"),
+                    {"version": version},
+                )
+                applied.add(version)
+
             await connection.execute(
                 insert(ModelSettingsRow)
-                .values(id=1, base_url=defaults.base_url, model=defaults.model, api_key="")
+                .values(
+                    id=1, base_url=defaults.base_url, model=defaults.model, api_key="",
+                    executor_base_url="", executor_model="", executor_api_key="",
+                )
                 .on_conflict_do_nothing(index_elements=[ModelSettingsRow.id])
             )
             await connection.execute(

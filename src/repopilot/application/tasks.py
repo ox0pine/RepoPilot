@@ -1,19 +1,31 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from uuid import UUID
 
+from repopilot.domain.context import ResolvedCommit
 from repopilot.domain.tasks import (
-    ApproveGoalRequest, CreateTask, GenerateGoalRequest, TaskDetail, TaskError,
-    TaskList, TaskStats, TaskStatus,
+    ApproveGoalRequest,
+    CreateTask,
+    GenerateGoalRequest,
+    ResolveCommitRequest,
+    TaskDetail,
+    TaskError,
+    TaskList,
+    TaskRevisionRequest,
+    TaskStats,
+    TaskStatus,
 )
 from repopilot.integration.goals import GoalClient
 from repopilot.integration.task_sources import GitHubSourceClient
 from repopilot.persistence.settings import (
-    GitHubEncryptionUnavailableError, GitHubSettingsRepository, SettingsRepository,
+    GitHubEncryptionUnavailableError,
+    GitHubSettingsRepository,
+    SettingsRepository,
     SettingsStorageError,
 )
-from repopilot.persistence.tasks import GenerationAttempt, INTERRUPTED_ERROR, TaskRepository
+from repopilot.persistence.tasks import INTERRUPTED_ERROR, GenerationAttempt, TaskRepository
 
 
 class TaskService:
@@ -28,7 +40,7 @@ class TaskService:
         self.source_client = source_client
         self.goal_client = goal_client
 
-    async def create(self, payload: CreateTask) -> TaskDetail:
+    async def _github_token(self) -> str:
         try:
             settings = await self.github_settings_repository.load()
         except GitHubEncryptionUnavailableError:
@@ -38,19 +50,31 @@ class TaskService:
         api_token = settings.api_token.get_secret_value()
         if not api_token:
             raise TaskError(503, "请先在设置中配置 GitHub API Token")
-        source = await self.source_client.fetch(payload, api_token)
+        return api_token
+
+    async def create(self, payload: CreateTask) -> TaskDetail:
+        source = await self.source_client.fetch(payload, await self._github_token())
         return await self.repository.create(source)
+
+    async def resolve_commit(self, payload: ResolveCommitRequest) -> ResolvedCommit:
+        return await self.source_client.resolve_commit(
+            payload.repository_url, payload.ref, await self._github_token(),
+        )
 
     async def detail(self, task_id: UUID) -> TaskDetail:
         return await self.repository.detail(task_id)
 
     async def list(
         self, limit: int = 10, cursor: str | None = None, status: TaskStatus | None = None,
+        repository: str | None = None, query: str | None = None, archived: bool = False,
     ) -> TaskList:
-        return await self.repository.list(limit, cursor, status)
+        return await self.repository.list(limit, cursor, status, repository, query, archived)
 
-    async def stats(self) -> TaskStats:
-        return await self.repository.stats()
+    async def stats(self, archived: bool = False) -> TaskStats:
+        return await self.repository.stats(archived)
+
+    async def repositories(self, archived: bool = False) -> list[str]:
+        return await self.repository.repositories(archived)
 
     async def _cancel_attempt(self, attempt: GenerationAttempt) -> None:
         # Shield the short cleanup transaction from the cancelled HTTP request.
@@ -58,11 +82,13 @@ class TaskService:
         cleanup = asyncio.create_task(self.repository.fail_generation(
             attempt.task_id, attempt.generation_id, INTERRUPTED_ERROR,
         ))
-        try:
-            await asyncio.shield(cleanup)
-        except (Exception, asyncio.CancelledError):
-            # Retrieve a detached cleanup exception without logging credentials.
-            cleanup.add_done_callback(lambda result: result.exception() if not result.cancelled() else None)
+        with suppress(asyncio.CancelledError):
+            outcomes = await asyncio.shield(asyncio.gather(cleanup, return_exceptions=True))
+            outcome = outcomes[0]
+            if isinstance(outcome, BaseException) and not isinstance(
+                outcome, (Exception, asyncio.CancelledError),
+            ):
+                raise outcome
 
     async def generate(self, task_id: UUID, payload: GenerateGoalRequest) -> TaskDetail:
         # Resolve the short commit even when cancellation arrives during startup,
@@ -73,39 +99,55 @@ class TaskService:
         try:
             attempt = await asyncio.shield(start)
         except asyncio.CancelledError:
-            try:
-                attempt = await asyncio.shield(start)
-            except (Exception, asyncio.CancelledError):
-                start.add_done_callback(lambda result: result.exception() if not result.cancelled() else None)
-            else:
-                await self._cancel_attempt(attempt)
+            with suppress(asyncio.CancelledError):
+                outcomes = await asyncio.shield(asyncio.gather(start, return_exceptions=True))
+                outcome = outcomes[0]
+                if isinstance(outcome, GenerationAttempt):
+                    await self._cancel_attempt(outcome)
+                elif isinstance(outcome, BaseException) and not isinstance(
+                    outcome, (Exception, asyncio.CancelledError),
+                ):
+                    raise outcome
             raise
-        try:
+
+        async def complete() -> TaskDetail | None:
             try:
-                try:
-                    settings = (await self.settings_repository.load()).model_copy(deep=True)
-                except SettingsStorageError:
-                    raise TaskError(503, "模型配置暂时不可用，请检查设置后重试") from None
-                if not settings.model.strip():
-                    raise TaskError(503, "请先在设置中配置并选择模型")
-                content = await self.goal_client.generate(
-                    settings, attempt.source_snapshot, attempt.previous_goal, attempt.feedback,
+                settings = (await self.settings_repository.load()).model_copy(deep=True)
+            except SettingsStorageError:
+                raise TaskError(503, "模型配置暂时不可用，请检查设置后重试") from None
+            if not settings.model.strip():
+                raise TaskError(503, "请先在设置中配置并选择模型")
+            content = await self.goal_client.generate(
+                settings, attempt.source_snapshot, attempt.previous_goal, attempt.feedback,
+            )
+            return await self.repository.complete_generation(
+                task_id, attempt.generation_id, content, settings.model,
+            )
+
+        try:
+            outcomes = await asyncio.gather(complete(), return_exceptions=True)
+            outcome = outcomes[0]
+            if isinstance(outcome, TaskError):
+                result = await self.repository.fail_generation(
+                    task_id, attempt.generation_id, outcome.detail,
                 )
-                result = await self.repository.complete_generation(
-                    task_id, attempt.generation_id, content, settings.model,
-                )
-            except TaskError as error:
-                result = await self.repository.fail_generation(task_id, attempt.generation_id, error.detail)
                 if result is None:
                     raise TaskError(409, "目标已更新，请重新确认") from None
-                raise
-            except Exception:
+                raise outcome
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            if isinstance(outcome, BaseException):
+                if not isinstance(outcome, Exception):
+                    raise outcome
                 # Never persist a raw provider/driver exception or return its text.
                 error = TaskError(502, "目标生成失败，请稍后重试")
-                result = await self.repository.fail_generation(task_id, attempt.generation_id, error.detail)
+                result = await self.repository.fail_generation(
+                    task_id, attempt.generation_id, error.detail,
+                )
                 if result is None:
                     raise TaskError(409, "目标已更新，请重新确认") from None
                 raise error from None
+            result = outcome
             if result is None:
                 raise TaskError(409, "目标已更新，请重新确认")
             return result
@@ -114,4 +156,15 @@ class TaskService:
             raise
 
     async def approve(self, task_id: UUID, payload: ApproveGoalRequest) -> TaskDetail:
-        return await self.repository.approve(task_id, payload.expected_revision, payload.goal_version)
+        return await self.repository.approve(
+            task_id, payload.expected_revision, payload.goal_version,
+        )
+
+    async def archive(self, task_id: UUID, payload: TaskRevisionRequest) -> TaskDetail:
+        return await self.repository.set_archived(task_id, payload.expected_revision, True)
+
+    async def unarchive(self, task_id: UUID, payload: TaskRevisionRequest) -> TaskDetail:
+        return await self.repository.set_archived(task_id, payload.expected_revision, False)
+
+    async def delete(self, task_id: UUID, payload: TaskRevisionRequest) -> None:
+        await self.repository.delete(task_id, payload.expected_revision)

@@ -222,7 +222,9 @@ async def test_hash_mismatch_is_a_safe_error_not_partial_context():
     _, blobs, _, respond = fixture({'README.md': b'original'})
     blobs[blob_sha(b'original')] = b'tampered'
     with pytest.raises(TaskError) as caught:
-        await RepositoryContextClient(transport=httpx.MockTransport(respond)).fetch(payload(), TOKEN, '')
+        await RepositoryContextClient(
+            transport=httpx.MockTransport(respond),
+        ).fetch(payload(), TOKEN, '')
     assert caught.value.status_code == 502
     assert TOKEN not in caught.value.detail
     assert 'tampered' not in caught.value.detail
@@ -255,7 +257,9 @@ async def test_context_status_errors_never_follow_redirects_or_leak(phase, statu
         return respond(request)
 
     with pytest.raises(TaskError) as caught:
-        await RepositoryContextClient(transport=httpx.MockTransport(transport)).fetch(payload(), TOKEN, '')
+        await RepositoryContextClient(
+            transport=httpx.MockTransport(transport),
+        ).fetch(payload(), TOKEN, '')
     assert caught.value.status_code == expected
     assert TOKEN not in caught.value.detail
     assert all(request.url.host == 'api.github.com' for request in requests)
@@ -272,7 +276,9 @@ async def test_context_network_errors_are_safe_and_not_retried(exception, expect
         raise exception(TOKEN)
 
     with pytest.raises(TaskError) as caught:
-        await RepositoryContextClient(transport=httpx.MockTransport(respond)).fetch(payload(), TOKEN, '')
+        await RepositoryContextClient(
+            transport=httpx.MockTransport(respond),
+        ).fetch(payload(), TOKEN, '')
     assert caught.value.status_code == expected
     assert TOKEN not in caught.value.detail
     assert len(calls) == 1
@@ -288,6 +294,8 @@ async def test_context_fetch_remains_inside_overall_source_deadline(monkeypatch)
     async def respond(request):
         if '/commits/' in request.url.path:
             return httpx.Response(200, json={'sha': COMMIT})
+        if request.url.path.endswith('/issues/7/comments'):
+            return httpx.Response(200, json=[])
         if '/issues/' in request.url.path:
             return httpx.Response(200, json={
                 'number': 7, 'title': 'Issue', 'body': 'Fix',
@@ -308,7 +316,9 @@ async def test_context_cancellation_is_not_swallowed():
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        await RepositoryContextClient(transport=httpx.MockTransport(respond)).fetch(payload(), TOKEN, '')
+        await RepositoryContextClient(
+            transport=httpx.MockTransport(respond),
+        ).fetch(payload(), TOKEN, '')
 
 
 async def test_context_contract_rejects_extra_fields():

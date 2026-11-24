@@ -4,7 +4,7 @@ import base64
 import binascii
 import json
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -21,12 +21,12 @@ from pydantic import (
 )
 
 from repopilot.domain.context import RepositoryContext
-
+from repopilot.domain.lifecycle import DeliveryState, RunStatus
 
 TaskStatus = Literal['draft', 'generating', 'awaiting_approval', 'approved', 'generation_failed']
 MessageKind = Literal['source', 'feedback', 'goal', 'approval']
 GenerationAction = Literal['generate', 'revise', 'retry']
-UTCDateTime = Annotated[AwareDatetime, AfterValidator(lambda value: value.astimezone(timezone.utc))]
+UTCDateTime = Annotated[AwareDatetime, AfterValidator(lambda value: value.astimezone(UTC))]
 PositiveInt = Annotated[int, Field(strict=True, ge=1)]
 NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 
@@ -66,8 +66,7 @@ def _repository_parts(path: str) -> tuple[str, str]:
     if len(parts) != 3 or parts[0]:
         raise ValueError('仓库链接格式应为 https://github.com/owner/repo')
     owner, repository = parts[1:]
-    if repository.endswith('.git'):
-        repository = repository[:-4]
+    repository = repository.removesuffix('.git')
     if (
         not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?', owner)
         or not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', repository)
@@ -79,8 +78,7 @@ def _repository_parts(path: str) -> tuple[str, str]:
 
 def normalize_github_repository_url(value: str) -> str:
     path = _github_path(value)
-    if path.endswith('/'):
-        path = path[:-1]
+    path = path.removesuffix('/')
     owner, repository = _repository_parts(path)
     return f'https://github.com/{owner}/{repository}'
 
@@ -120,6 +118,24 @@ def github_source_coordinates(repository_url: str, issue_url: str) -> tuple[str,
 
 class TaskModel(BaseModel):
     model_config = ConfigDict(extra='forbid', from_attributes=True)
+
+
+class ResolveCommitRequest(TaskModel):
+    repository_url: StrictStr
+    ref: StrictStr = Field(default='', max_length=200)
+
+    @field_validator('repository_url')
+    @classmethod
+    def normalize_repository(cls, value: str) -> str:
+        return normalize_github_repository_url(value)
+
+    @field_validator('ref')
+    @classmethod
+    def normalize_ref(cls, value: str) -> str:
+        value = value.strip()
+        if '\x00' in value:
+            raise ValueError('分支或 commit 引用无效')
+        return value
 
 
 class CreateTask(TaskModel):
@@ -176,6 +192,10 @@ class ApproveGoalRequest(TaskModel):
     goal_version: PositiveInt
 
 
+class TaskRevisionRequest(TaskModel):
+    expected_revision: PositiveInt
+
+
 class GoalContent(TaskModel):
     summary: StrictStr
     scope: list[StrictStr] = Field(min_length=1)
@@ -228,6 +248,14 @@ class TaskMessage(TaskModel):
     created_at: UTCDateTime
 
 
+class TaskRunSummary(TaskModel):
+    run_id: UUID
+    status: RunStatus
+    created_at: UTCDateTime
+    finished_at: UTCDateTime | None = None
+    delivery_status: DeliveryState | None = None
+
+
 class TaskSummary(TaskModel):
     id: UUID
     title: StrictStr
@@ -240,6 +268,8 @@ class TaskSummary(TaskModel):
     approved_goal_version: PositiveInt | None = None
     created_at: UTCDateTime
     updated_at: UTCDateTime
+    archived_at: UTCDateTime | None = None
+    latest_run: TaskRunSummary | None = None
 
 
 class TaskDetail(TaskSummary):
@@ -269,7 +299,7 @@ def encode_cursor(updated_at: datetime, task_id: UUID) -> str:
     if updated_at.tzinfo is None or updated_at.utcoffset() is None:
         raise ValueError('Cursor timestamp must include a timezone')
     payload = json.dumps(
-        [updated_at.astimezone(timezone.utc).isoformat(), str(task_id)],
+        [updated_at.astimezone(UTC).isoformat(), str(task_id)],
         separators=(',', ':'),
     ).encode('utf-8')
     return base64.urlsafe_b64encode(payload).decode('ascii').rstrip('=')
@@ -281,12 +311,16 @@ def decode_cursor(cursor: str) -> tuple[datetime, UUID]:
             raise ValueError
         payload = base64.b64decode(cursor + '=' * (-len(cursor) % 4), altchars=b'-_', validate=True)
         decoded = json.loads(payload)
-        if not isinstance(decoded, list) or len(decoded) != 2 or any(not isinstance(item, str) for item in decoded):
+        if (
+            not isinstance(decoded, list)
+            or len(decoded) != 2
+            or any(not isinstance(item, str) for item in decoded)
+        ):
             raise ValueError
         timestamp = datetime.fromisoformat(decoded[0])
         task_id = UUID(decoded[1])
         if encode_cursor(timestamp, task_id) != cursor:
             raise ValueError
-        return timestamp.astimezone(timezone.utc), task_id
+        return timestamp.astimezone(UTC), task_id
     except (ValueError, TypeError, UnicodeError, binascii.Error, OverflowError):
         raise TaskError(422, '分页游标无效，请刷新对话列表') from None

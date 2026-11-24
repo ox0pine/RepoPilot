@@ -1,5 +1,8 @@
 import { reactive, watch } from 'vue'
-import { getTaskStats, listTasks, type TaskStats, type TaskStatus, type TaskSummary } from '../api/tasks'
+import {
+  archiveTask, deleteTask, getTaskStats, listTaskRepositories, listTasks, unarchiveTask,
+  type TaskListOptions, type TaskStats, type TaskStatus, type TaskSummary,
+} from '../api/tasks'
 import { messageOf } from '../lib/errors'
 import { sessionToken, sessionVersion } from './session'
 
@@ -11,6 +14,12 @@ export const taskStore = reactive({
   stats: null as TaskStats | null,
   moreLoading: false,
   filter: null as TaskStatus | null,
+  repository: null as string | null,
+  query: '',
+  archived: false,
+  repositories: [] as string[],
+  mutationId: null as string | null,
+  mutationError: null as string | null,
 })
 
 const controllers = new Set<AbortController>()
@@ -32,6 +41,14 @@ function isCurrent(version: number, sequence: number, controller: AbortControlle
   return version === sessionVersion() && sequence === refreshSequence && !controller.signal.aborted
 }
 
+function listOptions(): TaskListOptions {
+  return {
+    repository: taskStore.repository,
+    query: taskStore.query,
+    archived: taskStore.archived,
+  }
+}
+
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 const POLL_INTERVAL = 3000
 
@@ -40,10 +57,13 @@ function stopPoll(): void {
   pollTimer = undefined
 }
 
-// Only a list that is actually waiting on the model needs to move by itself.
+// Poll only visible work that can still change without a task-list action.
 function schedulePoll(): void {
   stopPoll()
-  if (!sessionToken.value || !taskStore.items.some(item => item.status === 'generating')) return
+  const active = taskStore.items.some(item => item.status === 'generating'
+    || item.latest_run?.status === 'queued' || item.latest_run?.status === 'running'
+    || item.latest_run?.delivery_status === 'delivering')
+  if (!sessionToken.value || !active) return
   const version = sessionVersion()
   const sequence = refreshSequence
   pollTimer = setTimeout(() => {
@@ -57,12 +77,14 @@ function schedulePoll(): void {
 async function pollTaskState(): Promise<void> {
   const version = sessionVersion()
   const sequence = refreshSequence
+  const status = taskStore.filter
+  const options = listOptions()
   const listController = trackRequest()
   const statsController = trackRequest()
   await Promise.all([
     (async () => {
       try {
-        const result = await listTasks(10, null, listController.signal, taskStore.filter)
+        const result = await listTasks(10, null, listController.signal, status, options)
         if (!isCurrent(version, sequence, listController)) return
         for (const item of result.items) {
           const existing = taskStore.items.find(entry => entry.id === item.id)
@@ -80,7 +102,7 @@ async function pollTaskState(): Promise<void> {
     })(),
     (async () => {
       try {
-        const result = await getTaskStats(statsController.signal)
+        const result = await getTaskStats(statsController.signal, options.archived)
         if (isCurrent(version, sequence, statsController)) taskStore.stats = result
       } catch {
         // Ignore; the next poll or a manual refresh will pick it up.
@@ -104,6 +126,12 @@ export function resetTasks(): void {
   taskStore.stats = null
   taskStore.moreLoading = false
   taskStore.filter = null
+  taskStore.repository = null
+  taskStore.query = ''
+  taskStore.archived = false
+  taskStore.repositories = []
+  taskStore.mutationId = null
+  taskStore.mutationError = null
 }
 
 // The version, rather than token text, distinguishes A → B → A and re-login.
@@ -116,6 +144,8 @@ export async function refreshTasks(): Promise<void> {
   }
   const version = sessionVersion()
   const sequence = ++refreshSequence
+  const status = taskStore.filter
+  const options = listOptions()
   stopPoll()
   abortRequests()
   taskStore.listLoading = true
@@ -124,11 +154,12 @@ export async function refreshTasks(): Promise<void> {
   taskStore.nextCursor = null
   const listController = trackRequest()
   const statsController = trackRequest()
+  const repositoriesController = trackRequest()
 
   await Promise.all([
     (async () => {
       try {
-        const result = await listTasks(10, null, listController.signal, taskStore.filter)
+        const result = await listTasks(10, null, listController.signal, status, options)
         if (!isCurrent(version, sequence, listController)) return
         taskStore.items = result.items
         taskStore.nextCursor = result.next_cursor
@@ -141,7 +172,7 @@ export async function refreshTasks(): Promise<void> {
     })(),
     (async () => {
       try {
-        const result = await getTaskStats(statsController.signal)
+        const result = await getTaskStats(statsController.signal, options.archived)
         if (isCurrent(version, sequence, statsController)) taskStore.stats = result
       } catch {
         // 列表侧的 listError 已表达失败
@@ -149,8 +180,18 @@ export async function refreshTasks(): Promise<void> {
         controllers.delete(statsController)
       }
     })(),
+    (async () => {
+      try {
+        const result = await listTaskRepositories(repositoriesController.signal, options.archived)
+        if (isCurrent(version, sequence, repositoriesController)) taskStore.repositories = result
+      } catch {
+        // Repository options are refreshed with the list; keep the current options on failure.
+      } finally {
+        controllers.delete(repositoriesController)
+      }
+    })(),
   ])
-  schedulePoll()
+  if (version === sessionVersion() && sequence === refreshSequence) schedulePoll()
 }
 
 export async function loadMoreTasks(): Promise<void> {
@@ -158,11 +199,13 @@ export async function loadMoreTasks(): Promise<void> {
   if (!sessionToken.value || !cursor || taskStore.listLoading || taskStore.moreLoading) return
   const version = sessionVersion()
   const sequence = refreshSequence
+  const status = taskStore.filter
+  const options = listOptions()
   const controller = trackRequest()
   taskStore.moreLoading = true
   taskStore.listError = null
   try {
-    const result = await listTasks(10, cursor, controller.signal, taskStore.filter)
+    const result = await listTasks(10, cursor, controller.signal, status, options)
     if (!isCurrent(version, sequence, controller) || taskStore.nextCursor !== cursor) return
     const ids = new Set(taskStore.items.map(item => item.id))
     for (const item of result.items) {
@@ -184,6 +227,65 @@ export function setTaskFilter(status: TaskStatus | null): void {
   if (taskStore.filter === status) return
   taskStore.filter = status
   void refreshTasks()
+}
+
+export function setTaskRepository(repository: string | null): void {
+  if (taskStore.repository === repository) return
+  taskStore.repository = repository
+  void refreshTasks()
+}
+
+export function setTaskQuery(query: string): void {
+  const normalized = query.trim()
+  if (taskStore.query === normalized) return
+  taskStore.query = normalized
+  void refreshTasks()
+}
+
+export function setArchivedView(archived: boolean): void {
+  if (taskStore.archived === archived) return
+  taskStore.archived = archived
+  void refreshTasks()
+}
+
+export function clearTaskFilters(): void {
+  if (!taskStore.filter && !taskStore.repository && !taskStore.query) return
+  taskStore.filter = null
+  taskStore.repository = null
+  taskStore.query = ''
+  void refreshTasks()
+}
+
+async function mutateTask(task: TaskSummary, action: 'archive' | 'unarchive' | 'delete'): Promise<boolean> {
+  if (!sessionToken.value || taskStore.mutationId) return false
+  const version = sessionVersion()
+  const sequence = refreshSequence
+  const controller = trackRequest()
+  taskStore.mutationId = task.id
+  taskStore.mutationError = null
+  let succeeded = false
+  try {
+    if (action === 'archive') await archiveTask(task.id, task.revision, controller.signal)
+    else if (action === 'unarchive') await unarchiveTask(task.id, task.revision, controller.signal)
+    else await deleteTask(task.id, task.revision, controller.signal)
+    if (!isCurrent(version, sequence, controller)) return false
+    succeeded = true
+  } catch (error) {
+    if (isCurrent(version, sequence, controller)) taskStore.mutationError = messageOf(error)
+  } finally {
+    controllers.delete(controller)
+    if (isCurrent(version, sequence, controller)) taskStore.mutationId = null
+  }
+  if (succeeded && version === sessionVersion() && sequence === refreshSequence) await refreshTasks()
+  return succeeded
+}
+
+export function setTaskArchived(task: TaskSummary, archived: boolean): Promise<boolean> {
+  return mutateTask(task, archived ? 'archive' : 'unarchive')
+}
+
+export function removeTask(task: TaskSummary): Promise<boolean> {
+  return mutateTask(task, 'delete')
 }
 
 export function setAutoGenerate(id: string): void {

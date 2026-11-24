@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 import httpx
 
-from repopilot.domain.context import ContextFile, RepositoryContext
+from repopilot.domain.context import ContextFile, IssueComment, RepositoryContext
 from repopilot.domain.tasks import CreateTask, TaskError, github_source_coordinates
 from repopilot.integration import github_http
 from repopilot.integration.task_sources import _check_status, _invalid
@@ -44,10 +44,10 @@ def _safe_path(path: str) -> bool:
     for part in parts:
         name = part.lower()
         if (
-            name.startswith('.env') or name in {
+            name.startswith(('.env', 'id_rsa', 'id_ed25519', 'credentials', 'secret'))
+            or name in {
                 '.ssh', '.aws', '.gnupg', '.npmrc', '.pypirc', '.netrc', '.git-credentials',
             }
-            or name.startswith(('id_rsa', 'id_ed25519', 'credentials', 'secret'))
             or name.endswith(('.pem', '.key', '.p12', '.pfx', '.keystore'))
         ):
             return False
@@ -63,7 +63,10 @@ class RepositoryContextClient:
         self.transport = transport
 
     async def fetch(
-        self, payload: CreateTask, api_token: str, issue_text: str,
+        self, payload: CreateTask, api_token: str, issue_text: str, *,
+        issue_comments: list[IssueComment] | None = None,
+        comments_truncated: bool = False,
+        comment_omissions: list[str] | None = None,
     ) -> RepositoryContext:
         if not api_token.strip():
             raise TaskError(503, '请先在设置中配置 GitHub 凭据')
@@ -81,7 +84,12 @@ class RepositoryContextClient:
                     tree = json.loads(raw)
                 except (ValueError, UnicodeError):
                     raise _invalid() from None
-                return await self._build(client, prefix, payload.baseline_commit, tree, issue_text)
+                return await self._build(
+                    client, prefix, payload.baseline_commit, tree, issue_text,
+                    issue_comments=issue_comments or [],
+                    comments_truncated=comments_truncated,
+                    comment_omissions=comment_omissions or [],
+                )
         except (TimeoutError, httpx.TimeoutException):
             raise TaskError(504, '读取 GitHub 来源超时，请稍后重试') from None
         except httpx.RequestError:
@@ -106,6 +114,8 @@ class RepositoryContextClient:
 
     async def _build(
         self, client: httpx.AsyncClient, prefix: str, commit: str, tree: object, issue_text: str,
+        *, issue_comments: list[IssueComment], comments_truncated: bool,
+        comment_omissions: list[str],
     ) -> RepositoryContext:
         if (
             not isinstance(tree, dict) or not isinstance(tree.get('tree'), list)
@@ -230,6 +240,7 @@ class RepositoryContextClient:
             ))
         omissions.append('仅读取优先说明、配置、Issue 匹配路径与最多 3 个源码样本；其余文件未读取')
         return RepositoryContext(
-            commit=commit, tree=saved_paths, files=files, omissions=omissions,
-            tree_truncated=truncated,
+            commit=commit, tree=saved_paths, files=files,
+            omissions=[*omissions, *comment_omissions], tree_truncated=truncated,
+            issue_comments=issue_comments, comments_truncated=comments_truncated,
         )

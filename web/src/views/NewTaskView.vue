@@ -5,6 +5,8 @@ import { ArrowLeft, ArrowRight, CircleAlert, GitBranch, GitCommitHorizontal, Lin
 import { ApiError } from '../api/client'
 import { isUnknownOutcome, messageOf, needsConfiguration } from '../lib/errors'
 import { createTask, type CreateTask } from '../api/tasks'
+import { resolveCommit } from '../api/sources'
+import { repositoryFromIssue, validateCommitResolution } from '../lib/taskSource'
 import { followLink, navigate } from '../router'
 import { sessionVersion } from '../stores/session'
 import { setAutoGenerate } from '../stores/tasks'
@@ -20,7 +22,13 @@ const creating = ref(false)
 const requestError = ref('')
 const needsSettings = ref(false)
 const uncertainResult = ref(false)
+const sourceRef = ref('')
+const resolving = ref(false)
+const resolutionError = ref('')
+const resolved = ref<{ ref: string; commitSha: string } | null>(null)
 let controller: AbortController | null = null
+let resolutionController: AbortController | null = null
+let resolutionSequence = 0
 let active = true
 
 // The backend owns the source rules; this form only refuses to send blanks and
@@ -44,9 +52,29 @@ function validate(field: Field): string | null {
   errors[field] = ''
   return value
 }
+function invalidateResolution(): void {
+  resolutionSequence += 1
+  resolutionController?.abort()
+  resolutionController = null
+  resolving.value = false
+  resolutionError.value = ''
+  resolved.value = null
+}
 function update(field: Field, value: string): void {
+  invalidateResolution()
   values[field] = value
   errors[field] = ''
+  if (field === 'issue_url') {
+    const repository = repositoryFromIssue(value)
+    if (repository && !values.repository_url.trim()) {
+      values.repository_url = repository
+      errors.repository_url = ''
+    }
+  }
+}
+function updateRef(value: string): void {
+  invalidateResolution()
+  sourceRef.value = value
 }
 function cancelRequest(): void {
   controller?.abort()
@@ -55,6 +83,7 @@ function cancelRequest(): void {
 }
 watch(() => sessionVersion(), () => {
   cancelRequest()
+  invalidateResolution()
   requestError.value = ''
   needsSettings.value = false
   uncertainResult.value = false
@@ -62,7 +91,49 @@ watch(() => sessionVersion(), () => {
 onBeforeUnmount(() => {
   active = false
   cancelRequest()
+  invalidateResolution()
 })
+async function resolveHead(): Promise<void> {
+  if (creating.value) return
+  const repository = validate('repository_url')
+  if (!repository) {
+    repositoryInput.value?.focus()
+    return
+  }
+  const refName = sourceRef.value.trim()
+  const version = sessionVersion()
+  resolutionController?.abort()
+  const sequence = ++resolutionSequence
+  const request = new AbortController()
+  resolutionController = request
+  resolving.value = true
+  resolutionError.value = ''
+  resolved.value = null
+  const current = () => active
+    && !request.signal.aborted
+    && version === sessionVersion()
+    && sequence === resolutionSequence
+    && resolutionController === request
+  try {
+    const response = await resolveCommit({ repository_url: repository, ref: refName }, request.signal)
+    if (!current()) return
+    const result = validateCommitResolution(response, repository)
+    if (!result) {
+      resolutionError.value = '服务器返回的解析结果无效，请重试或手动填写 40 位 commit SHA。'
+      return
+    }
+    values.baseline_commit = result.commit_sha
+    errors.baseline_commit = ''
+    resolved.value = { ref: result.ref, commitSha: result.commit_sha }
+  } catch (error) {
+    if (current()) resolutionError.value = messageOf(error, '无法解析 HEAD，请检查仓库和分支后重试。')
+  } finally {
+    if (current()) {
+      resolving.value = false
+      resolutionController = null
+    }
+  }
+}
 async function submit(): Promise<void> {
   if (creating.value) return
   const repository = validate('repository_url')
@@ -72,6 +143,7 @@ async function submit(): Promise<void> {
     inputFor(!repository ? 'repository_url' : !commit ? 'baseline_commit' : 'issue_url')?.focus()
     return
   }
+  invalidateResolution()
   const version = sessionVersion()
   const request = new AbortController()
   controller = request
@@ -125,22 +197,35 @@ async function submit(): Promise<void> {
         <NButton size="small" attr-type="button" class="settings-button" aria-haspopup="dialog" @click="emit('settings')"><template #icon><Settings :size="16" :stroke-width="1.5" aria-hidden="true" /></template>打开设置</NButton>
       </section>
       <div class="field">
+        <div class="field-heading"><label for="task-issue"><Link :size="16" :stroke-width="1.5" aria-hidden="true" />Issue 链接</label></div>
+        <NInput ref="issueInput" :value="values.issue_url" :disabled="creating" :status="errors.issue_url ? 'error' : undefined" placeholder="https://github.com/owner/repo/issues/1" :input-props="{ id: 'task-issue', autocomplete: 'off', spellcheck: false, 'aria-invalid': !!errors.issue_url, 'aria-describedby': 'issue-help issue-error' }" @update:value="update('issue_url', $event)" />
+        <p id="issue-help" class="field-help">仓库为空时，粘贴合法 Issue 会自动填写所属仓库。暂不支持 Pull Request。</p>
+        <p v-if="errors.issue_url" id="issue-error" class="field-error" role="alert">{{ errors.issue_url }}</p>
+      </div>
+      <div class="field">
         <div class="field-heading"><label for="task-repository"><GitBranch :size="16" :stroke-width="1.5" aria-hidden="true" />仓库链接</label></div>
         <NInput ref="repositoryInput" :value="values.repository_url" :disabled="creating" :status="errors.repository_url ? 'error' : undefined" placeholder="https://github.com/owner/repo" :input-props="{ id: 'task-repository', autocomplete: 'off', spellcheck: false, 'aria-invalid': !!errors.repository_url, 'aria-describedby': 'repository-help repository-error' }" @update:value="update('repository_url', $event)" />
         <p id="repository-help" class="field-help">GitHub 仓库主页地址。私有仓库需要相应的 GitHub token 权限。</p>
         <p v-if="errors.repository_url" id="repository-error" class="field-error" role="alert">{{ errors.repository_url }}</p>
       </div>
       <div class="field">
-        <div class="field-heading"><label for="task-commit"><GitCommitHorizontal :size="16" :stroke-width="1.5" aria-hidden="true" />代码版本</label></div>
-        <NInput ref="commitInput" class="commit-input" :value="values.baseline_commit" :disabled="creating" :status="errors.baseline_commit ? 'error' : undefined" placeholder="40 位十六进制 SHA" :input-props="{ id: 'task-commit', autocomplete: 'off', spellcheck: false, 'aria-invalid': !!errors.baseline_commit, 'aria-describedby': 'commit-help commit-error' }" @update:value="update('baseline_commit', $event)" />
-        <p id="commit-help" class="field-help">任务每次执行都从此版本重新开始，不接受分支名或短 SHA。</p>
-        <p v-if="errors.baseline_commit" id="commit-error" class="field-error" role="alert">{{ errors.baseline_commit }}</p>
+        <div class="field-heading"><label for="task-ref"><GitBranch :size="16" :stroke-width="1.5" aria-hidden="true" />分支 / ref（可选）</label></div>
+        <div class="ref-controls">
+          <NInput class="ref-input" :value="sourceRef" :disabled="creating" placeholder="留空使用默认分支" :input-props="{ id: 'task-ref', autocomplete: 'off', spellcheck: false, 'aria-describedby': 'ref-help ref-error' }" @update:value="updateRef" />
+          <NButton attr-type="button" class="resolve-button" :disabled="creating || !values.repository_url.trim()" :aria-busy="resolving" @click="resolveHead">{{ resolving ? '重新解析 HEAD' : '解析 HEAD' }}</NButton>
+        </div>
+        <p id="ref-help" class="field-help">解析只回填代码版本，不会创建任务。</p>
+        <p v-if="resolutionError" id="ref-error" class="field-error" role="alert">{{ resolutionError }}</p>
       </div>
       <div class="field">
-        <div class="field-heading"><label for="task-issue"><Link :size="16" :stroke-width="1.5" aria-hidden="true" />Issue 链接</label></div>
-        <NInput ref="issueInput" :value="values.issue_url" :disabled="creating" :status="errors.issue_url ? 'error' : undefined" placeholder="https://github.com/owner/repo/issues/1" :input-props="{ id: 'task-issue', autocomplete: 'off', spellcheck: false, 'aria-invalid': !!errors.issue_url, 'aria-describedby': 'issue-help issue-error' }" @update:value="update('issue_url', $event)" />
-        <p id="issue-help" class="field-help">Issue 必须属于上述仓库，暂不支持 Pull Request。更换来源请新建任务。</p>
-        <p v-if="errors.issue_url" id="issue-error" class="field-error" role="alert">{{ errors.issue_url }}</p>
+        <div class="field-heading"><label for="task-commit"><GitCommitHorizontal :size="16" :stroke-width="1.5" aria-hidden="true" />代码版本</label></div>
+        <NInput ref="commitInput" class="commit-input" :value="values.baseline_commit" :disabled="creating" :status="errors.baseline_commit ? 'error' : undefined" placeholder="40 位十六进制 SHA" :input-props="{ id: 'task-commit', autocomplete: 'off', spellcheck: false, 'aria-invalid': !!errors.baseline_commit, 'aria-describedby': 'commit-help commit-error' }" @update:value="update('baseline_commit', $event)" />
+        <p id="commit-help" class="field-help">可解析分支 HEAD 或手动填写。任务每次执行都从此版本重新开始，不接受短 SHA。</p>
+        <p v-if="errors.baseline_commit" id="commit-error" class="field-error" role="alert">{{ errors.baseline_commit }}</p>
+        <NAlert v-if="resolved" type="success" :show-icon="true" class="resolution-success" role="status" title="已解析，请确认锁定">
+          <p class="resolution-line">实际 ref：<code>{{ resolved.ref }}</code></p>
+          <p class="resolution-line">commit SHA：<code>{{ resolved.commitSha }}</code></p>
+        </NAlert>
       </div>
       <NAlert v-if="requestError && !needsSettings" type="error" :show-icon="true" role="alert" class="request-error" title="暂时无法创建任务">
         {{ requestError }}
@@ -171,6 +256,13 @@ h2 { margin: 0 0 4px; font-size: 15px; font-weight: 500; }
 .field label svg { color: var(--text-muted); }
 .field :deep(.n-input) { min-height: 40px; }
 .commit-input :deep(input) { font-family: var(--font-mono); font-size: 12px; }
+.ref-controls { display: flex; align-items: flex-start; gap: 12px; }
+.ref-input { flex: 1; min-width: 0; }
+.resolve-button { flex-shrink: 0; min-height: 40px; }
+.resolution-success { margin-top: 12px; }
+.resolution-line { margin: 0; font-size: 12px; line-height: 1.7; }
+.resolution-line + .resolution-line { margin-top: 4px; }
+.resolution-line code { font-family: var(--font-mono); }
 .field-help, .field-error { margin: 8px 0 0; font-size: 12px; line-height: 1.6; }
 .field-help { color: var(--text-muted); }
 .field-error { color: var(--danger-text); }
@@ -194,6 +286,8 @@ h2 { margin: 0 0 4px; font-size: 15px; font-weight: 500; }
 @media (max-width: 768px) { .new-task { padding: 0 0 24px; } .source-form { padding: 20px; } }
 @media (max-width: 560px) {
   .source-form { padding: 20px 16px; }
+  .ref-controls { flex-direction: column; align-items: stretch; }
+  .resolve-button { width: 100%; min-height: 44px; }
   .form-footer { flex-direction: column; align-items: stretch; gap: 16px; }
   .submit-button { width: 100%; min-height: 44px; }
   .configuration-notice { flex-wrap: wrap; }
