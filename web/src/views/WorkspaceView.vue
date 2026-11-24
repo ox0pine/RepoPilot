@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref } from 'vue'
 import WorkspaceSidebar from '../components/WorkspaceSidebar.vue'
+import WorkerStatus from '../components/WorkerStatus.vue'
 import TaskListView from './TaskListView.vue'
 import NewTaskView from './NewTaskView.vue'
 import TaskDetailView from './TaskDetailView.vue'
@@ -19,6 +20,7 @@ const taskId = computed(() => route.value.startsWith('/app/tasks/') ? route.valu
   <div class="workspace-layout">
     <WorkspaceSidebar @settings="settingsOpen = true" @logout="emit('logout')" />
     <main id="main" class="workspace-main" tabindex="-1">
+      <WorkerStatus />
       <NewTaskView v-if="route === '/app/new'" @settings="settingsOpen = true" @changed="refreshTasks" />
       <TaskDetailView v-else-if="taskId" :key="taskId" :task-id="taskId" @settings="settingsOpen = true" />
       <TaskListView v-else />

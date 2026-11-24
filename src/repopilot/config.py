@@ -12,6 +12,9 @@ class AppSettings(BaseSettings):
     )
     redis_url: str = Field(default="redis://127.0.0.1:6379/0", repr=False)
     execution_image: str = Field(default="repopilot-dev:local", min_length=1, max_length=256)
+    worker_concurrency: int = Field(default=2, ge=1, le=8)
+    execution_baseline_timeout: float = Field(default=180, ge=1, le=300)
+    execution_final_timeout: float = Field(default=300, ge=1, le=300)
 
     model_config = SettingsConfigDict(
         env_file=".env",

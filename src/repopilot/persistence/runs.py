@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
@@ -19,6 +19,7 @@ from sqlalchemy import (
     func,
     select,
     text,
+    update,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
@@ -41,6 +42,7 @@ from repopilot.domain.runs import (
     RunCheck,
     RunDetail,
     RunEvent,
+    RunProgress,
     RunSummary,
 )
 from repopilot.domain.secrets import redact_secrets, secret_values
@@ -49,6 +51,7 @@ from repopilot.domain.tasks import GoalContent, SourceSnapshot, TaskError
 from repopilot.persistence.database import Base, Database, TaskGoalRow, TaskRow
 
 LIMIT_ERROR = '成果超过保存上限，未生成完整Patch'
+RUN_LEASE_DURATION = timedelta(seconds=30)
 
 
 class RunRow(Base):
@@ -60,6 +63,8 @@ class RunRow(Base):
         Index('runs_active_task', 'task_id', unique=True, postgresql_where=text("status IN ('queued','running')")),
         Index('runs_recent', 'task_id', 'created_at', 'id'),
         Index('runs_queue', 'created_at', 'id', postgresql_where=text("status = 'queued'")),
+        Index('runs_recovery', 'lease_expires_at', 'created_at', 'id',
+              postgresql_where=text("status = 'running'")),
     )
 
     id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
@@ -80,6 +85,7 @@ class RunRow(Base):
     model_endpoint: Mapped[str | None] = mapped_column(Text)
     model_name: Mapped[str | None] = mapped_column(Text)
     worker_token: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     report: Mapped[str] = mapped_column(Text, nullable=False, default='')
     patch: Mapped[str] = mapped_column(Text, nullable=False, default='')
     checks: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
@@ -165,8 +171,15 @@ class RunRepository:
         )
 
     @staticmethod
-    def _owned(row: RunRow, worker_token: UUID) -> bool:
-        return row.status == 'running' and row.worker_token == worker_token
+    async def _locked_owned(
+        session: AsyncSession, run_id: UUID, worker_token: UUID,
+    ) -> RunRow | None:
+        return await session.scalar(select(RunRow).where(
+            RunRow.id == run_id,
+            RunRow.status == 'running',
+            RunRow.worker_token == worker_token,
+            RunRow.lease_expires_at > func.clock_timestamp(),
+        ).with_for_update())
 
     async def create(self, task_id: UUID, payload: CreateRunRequest) -> RunDetail:
         async with self._transaction() as session:
@@ -185,7 +198,7 @@ class RunRepository:
             row = RunRow(
                 id=uuid4(), task_id=task_id, goal_version=payload.goal_version, status='queued',
                 cancel_requested=False, created_at=now, image=self.default_image,
-                setup_command='', check_command='',
+                lease_expires_at=now, setup_command='', check_command='',
                 source_snapshot=task.source_snapshot, goal_content=goal.content,
                 report='', patch='', checks=[],
             )
@@ -205,7 +218,28 @@ class RunRepository:
 
     async def detail(self, task_id: UUID, run_id: UUID) -> RunDetail:
         async with self._transaction() as session:
-            return await self._detail(session, await self._locked(session, run_id, task_id))
+            row = await session.scalar(select(RunRow).where(RunRow.id == run_id, RunRow.task_id == task_id))
+            if row is None:
+                raise TaskError(404, '执行记录不存在')
+            return await self._detail(session, row)
+
+    async def progress(self, task_id: UUID, run_id: UUID, after_event_id: int = 0) -> RunProgress:
+        from repopilot.persistence.deliveries import DeliveryRepository, RunDeliveryRow
+
+        async with self._transaction() as session:
+            row = await session.scalar(select(RunRow).where(RunRow.id == run_id, RunRow.task_id == task_id))
+            if row is None:
+                raise TaskError(404, '执行记录不存在')
+            limit = 100
+            events = (await session.scalars(select(RunEventRow).where(
+                RunEventRow.run_id == row.id, RunEventRow.id > after_event_id,
+            ).order_by(RunEventRow.id).limit(limit + 1))).all()
+            delivery = DeliveryRepository.public(await session.get(RunDeliveryRow, row.id))
+            return RunProgress(
+                **self._summary(row).model_dump(),
+                events=[RunEvent(id=e.id, kind=e.kind, payload=e.payload, created_at=e.created_at) for e in events[:limit]],
+                delivery=delivery, has_more_events=len(events) > limit,
+            )
 
     async def cancel(self, task_id: UUID, run_id: UUID) -> RunDetail:
         async with self._transaction() as session:
@@ -220,17 +254,17 @@ class RunRepository:
             return await self._detail(session, row)
 
     async def claim(self) -> ClaimedRun | None:
-        """FIFO short transactions, never hold locks across external execution."""
+        """Claim an available queued row in FIFO order without holding execution locks."""
         while True:
             async with self._transaction() as session:
-                candidate = (await session.execute(select(RunRow.id, RunRow.task_id).where(
-                    RunRow.status == 'queued').order_by(RunRow.created_at, RunRow.id).limit(1))).first()
-                if candidate is None:
+                row = await session.scalar(select(RunRow).where(
+                    RunRow.status == 'queued',
+                ).order_by(RunRow.created_at, RunRow.id).limit(1).with_for_update(skip_locked=True))
+                if row is None:
                     return None
-                task = await session.scalar(select(TaskRow).where(TaskRow.id == candidate.task_id).with_for_update())
-                row = await self._locked(session, candidate.id)
-                if row.status != 'queued':
-                    continue
+                task = await session.scalar(
+                    select(TaskRow).where(TaskRow.id == row.task_id).with_for_update()
+                )
                 now = await session.scalar(select(func.clock_timestamp()))
                 if task is None or task.status != 'approved' or task.current_goal_version != row.goal_version or task.approved_goal_version != row.goal_version:
                     row.status = 'blocked'
@@ -241,34 +275,55 @@ class RunRepository:
                 row.status = 'running'
                 row.started_at = now
                 row.worker_token = uuid4()
+                row.lease_expires_at = now + RUN_LEASE_DURATION
                 await session.flush()
                 return self._claimed(row)
 
-    async def running(self) -> list[RunSummary]:
+    async def running(self, *, expired_only: bool = False) -> list[RunSummary]:
         async with self._transaction() as session:
-            rows = (await session.scalars(select(RunRow).where(RunRow.status == 'running').order_by(RunRow.created_at, RunRow.id))).all()
+            query = select(RunRow).where(RunRow.status == 'running')
+            if expired_only:
+                query = query.where(RunRow.lease_expires_at <= func.clock_timestamp())
+            rows = (await session.scalars(query.order_by(RunRow.created_at, RunRow.id))).all()
             return [self._summary(row) for row in rows]
 
     async def recover(self, run_id: UUID) -> ClaimedRun | None:
-        """Fence the previous worker before attempting orphan container cleanup."""
+        """Rotate ownership only after rechecking expiry under the run row lock."""
         async with self._transaction() as session:
             row = await self._locked(session, run_id)
-            if row.status != 'running':
+            now = await session.scalar(select(func.clock_timestamp()))
+            if row.status != 'running' or row.lease_expires_at is None or row.lease_expires_at > now:
                 return None
             row.worker_token = uuid4()
+            row.lease_expires_at = now + RUN_LEASE_DURATION
             await session.flush()
             return self._claimed(row)
 
+    async def renew_lease(self, run_id: UUID, worker_token: UUID) -> bool:
+        async with self._transaction() as session:
+            result = await session.execute(update(RunRow).where(
+                RunRow.id == run_id,
+                RunRow.worker_token == worker_token,
+                RunRow.status == 'running',
+                RunRow.lease_expires_at > func.clock_timestamp(),
+            ).values(lease_expires_at=func.clock_timestamp() + RUN_LEASE_DURATION))
+            return result.rowcount == 1
+
     async def cancellation_requested(self, run_id: UUID, worker_token: UUID) -> bool:
         async with self._transaction() as session:
-            row = await session.get(RunRow, run_id)
-            return row is None or not self._owned(row, worker_token) or row.cancel_requested
+            requested = await session.scalar(select(RunRow.cancel_requested).where(
+                RunRow.id == run_id,
+                RunRow.status == 'running',
+                RunRow.worker_token == worker_token,
+                RunRow.lease_expires_at > func.clock_timestamp(),
+            ))
+            return requested is not False
 
     async def set_model(self, run_id: UUID, worker_token: UUID, *, endpoint: str, model: str) -> bool:
         endpoint = normalize_base_url(endpoint)
         async with self._transaction() as session:
-            row = await self._locked(session, run_id)
-            if not self._owned(row, worker_token):
+            row = await self._locked_owned(session, run_id, worker_token)
+            if row is None:
                 return False
             if row.model_endpoint is not None or row.model_name is not None:
                 if row.model_endpoint != endpoint or row.model_name != model:
@@ -279,8 +334,8 @@ class RunRepository:
 
     async def set_image_id(self, run_id: UUID, worker_token: UUID, image_id: str) -> bool:
         async with self._transaction() as session:
-            row = await self._locked(session, run_id)
-            if not self._owned(row, worker_token):
+            row = await self._locked_owned(session, run_id, worker_token)
+            if row is None:
                 return False
             if row.image_id is not None and row.image_id != image_id:
                 raise TaskError(409, '执行镜像已固定，不能更改')
@@ -291,8 +346,8 @@ class RunRepository:
         self, run_id: UUID, worker_token: UUID, *, setup_command: str, check_command: str,
     ) -> bool:
         async with self._transaction() as session:
-            row = await self._locked(session, run_id)
-            if not self._owned(row, worker_token):
+            row = await self._locked_owned(session, run_id, worker_token)
+            if row is None:
                 return False
             if row.check_command:
                 if row.setup_command != setup_command or row.check_command != check_command:
@@ -312,8 +367,8 @@ class RunRepository:
         if size > MAX_EVENT_BYTES:
             raise TaskError(409, '执行事件超过保存上限')
         async with self._transaction() as session:
-            row = await self._locked(session, run_id)
-            if not self._owned(row, worker_token):
+            row = await self._locked_owned(session, run_id, worker_token)
+            if row is None:
                 return False
             count = await session.scalar(select(func.count()).select_from(RunEventRow).where(RunEventRow.run_id == run_id))
             if count >= MAX_EVENTS:
@@ -334,8 +389,8 @@ class RunRepository:
     async def record_cleanup_error(self, run_id: UUID, worker_token: UUID) -> bool:
         """Keep running on cleanup failure; a later worker must retry recovery."""
         async with self._transaction() as session:
-            row = await self._locked(session, run_id)
-            if not self._owned(row, worker_token):
+            row = await self._locked_owned(session, run_id, worker_token)
+            if row is None:
                 return False
             row.error = '执行容器清理失败，尚未确认停止，请检查执行环境'
             return True
@@ -361,8 +416,8 @@ class RunRepository:
         if error is not None and len(error.encode('utf-8')) > MAX_REPORT_BYTES:
             error = '执行失败，错误信息超过保存上限'
         async with self._transaction() as session:
-            row = await self._locked(session, run_id)
-            if not self._owned(row, worker_token):
+            row = await self._locked_owned(session, run_id, worker_token)
+            if row is None:
                 return None
             if row.cancel_requested or status in {'cancelled', 'interrupted'}:
                 if not cleanup_confirmed:
@@ -371,6 +426,7 @@ class RunRepository:
                     status = 'cancelled'
             row.status, row.report, row.patch, row.checks, row.error = status, report, patch, stored_checks or row.checks, error
             row.finished_at = await session.scalar(select(func.clock_timestamp()))
-            session.add(RunEventRow(run_id=run_id, kind='state', payload={'status': status}, created_at=row.finished_at))
+            row.lease_expires_at = row.finished_at
+            session.add(RunEventRow(run_id=row.id, kind='state', payload={'status': status}, created_at=row.finished_at))
             await session.flush()
             return await self._detail(session, row)

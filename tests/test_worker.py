@@ -12,11 +12,12 @@ import pytest_asyncio
 from conftest import real_docker, schema_database
 from cryptography.fernet import Fernet
 from factories import approved_task, make_request
-from pydantic import SecretStr
-from sqlalchemy import select, text
+from pydantic import SecretStr, ValidationError
+from sqlalchemy import select, text, update
 from test_workspace import TOKEN, command
 
 from repopilot import worker as worker_module
+from repopilot.config import AppSettings
 from repopilot.domain.settings import ensure_ssh_pair
 from repopilot.domain.tasks import TaskError
 from repopilot.execution import workspace as workspace_module
@@ -26,8 +27,6 @@ from repopilot.persistence.database import GitHubSettingsRow, ModelSettingsRow, 
 from repopilot.persistence.runs import RunRepository, RunRow
 from repopilot.persistence.settings import GitHubSettingsRepository, SettingsRepository
 from repopilot.worker import Worker
-
-LOCK_KEY = 721804630
 
 
 @pytest_asyncio.fixture
@@ -43,7 +42,9 @@ async def repositories(database):
         github.public_key = public_key
         github.private_key_ciphertext = Fernet(key).encrypt(private_key.encode()).decode()
         github.api_token_ciphertext = Fernet(key).encrypt(TOKEN.encode()).decode()
-    return SettingsRepository(database), GitHubSettingsRepository(database, SecretStr(key.decode()))
+    models = SettingsRepository(database, SecretStr(key.decode()))
+    await models.initialize()
+    return models, GitHubSettingsRepository(database, SecretStr(key.decode()))
 
 
 async def eventually(operation, predicate, *, timeout=12):
@@ -73,10 +74,12 @@ class ControlledEngine:
         self.cleanups = []
         self.effects = []
         self.git_auth_strategies = []
+        self.models = []
         self.waiting = asyncio.Queue()
 
     async def run(self, *, run_id, source, goal, model, github_credentials, git_auth_strategy, image, sink):
         self.git_auth_strategies.append(git_auth_strategy)
+        self.models.append(model)
         self.calls.append(run_id)
         self.started.put_nowait(run_id)
         self.entered.set()
@@ -123,9 +126,9 @@ class LateCreateEngine(ControlledEngine):
 
 
 @asynccontextmanager
-async def running_worker(database, repositories, engine):
+async def running_worker(database, repositories, engine, *, concurrency=1):
     stop = asyncio.Event()
-    worker = Worker(database, *repositories, engine=engine)
+    worker = Worker(database, *repositories, engine=engine, concurrency=concurrency)
     job = asyncio.create_task(worker.run(stop))
     try:
         yield stop, job
@@ -141,20 +144,53 @@ async def enqueue(database, number=1):
     return task, run
 
 
-async def test_session_advisory_lock_refuses_second_worker(database, repositories):
-    task, run = await enqueue(database)
-    engine = ControlledEngine()
-    async with database.engine.connect() as owner:
-        assert await owner.scalar(text('SELECT pg_try_advisory_lock(:key)'), {'key': LOCK_KEY})
-        try:
-            await asyncio.wait_for(Worker(database, *repositories, engine=engine).run(), 3)
-            assert (await RunRepository(database).detail(task.id, run.id)).status == 'queued'
-            assert engine.calls == engine.cleanups == []
-        finally:
-            await owner.execute(text('SELECT pg_advisory_unlock(:key)'), {'key': LOCK_KEY})
+async def expire_lease(database, run_id):
+    async with database.session() as session, session.begin():
+        await session.execute(update(RunRow).where(RunRow.id == run_id).values(
+            lease_expires_at=text("clock_timestamp() - interval '1 second'"),
+        ))
 
 
-async def test_fifo_is_strictly_sequential_without_external_wait_row_locks(database, repositories):
+def test_worker_concurrency_setting_defaults_and_is_bounded():
+    assert AppSettings(api_token=SecretStr('token')).worker_concurrency == 2
+    assert AppSettings(api_token=SecretStr('token'), worker_concurrency=8).worker_concurrency == 8
+    for value in (0, 9):
+        with pytest.raises(ValidationError):
+            AppSettings(api_token=SecretStr('token'), worker_concurrency=value)
+
+
+async def test_second_worker_executes_without_global_lock(database, repositories):
+    first, second = await enqueue(database, 1), await enqueue(database, 2)
+    engines = [ControlledEngine(), ControlledEngine()]
+    stops = [asyncio.Event(), asyncio.Event()]
+    jobs = [
+        asyncio.create_task(Worker(
+            database, *repositories, engine=engine, concurrency=1,
+        ).run(stop))
+        for engine, stop in zip(engines, stops, strict=True)
+    ]
+    try:
+        started = await asyncio.wait_for(asyncio.gather(
+            *(engine.started.get() for engine in engines)
+        ), 5)
+        assert set(started) == {first[1].id, second[1].id}
+        for engine in engines:
+            engine.release.put_nowait(None)
+        runs = RunRepository(database)
+        for task, run in (first, second):
+            await eventually(
+                lambda task=task, run=run: runs.detail(task.id, run.id),
+                lambda detail: detail.status == 'completed',
+            )
+    finally:
+        for stop, engine in zip(stops, engines, strict=True):
+            stop.set()
+            engine.release.put_nowait(None)
+        await asyncio.wait_for(asyncio.gather(*jobs), 5)
+    assert all(engine.cleanups for engine in engines)
+
+
+async def test_single_slot_fifo_without_external_wait_row_locks(database, repositories):
     first, second = await enqueue(database, 1), await enqueue(database, 2)
     engine = ControlledEngine()
     runs = RunRepository(database)
@@ -218,6 +254,7 @@ async def test_startup_recovery_fences_old_owner_without_tool_replay(database, r
     runs = RunRepository(database)
     stale = await runs.claim()
     await runs.append_event(run.id, stale.worker_token, 'tool_start', {'call_id': 'unknown-action', 'name': 'shell'})
+    await expire_lease(database, run.id)
     engine = ControlledEngine(cleanup_wait=True, cleanup_error=cleanup_error)
     async with running_worker(database, repositories, engine) as (stop, job):
         await asyncio.wait_for(engine.cleanup_started.wait(), 5)
@@ -245,6 +282,7 @@ async def test_startup_recovery_rechecks_delayed_container_create(database, repo
     task, run = await enqueue(database)
     runs = RunRepository(database)
     await runs.claim()
+    await expire_lease(database, run.id)
     engine = LateCreateEngine()
 
     async with running_worker(database, repositories, engine) as (stop, job):
@@ -264,6 +302,7 @@ async def test_startup_recovery_second_cleanup_failure_stays_running(database, r
     task, run = await enqueue(database)
     runs = RunRepository(database)
     await runs.claim()
+    await expire_lease(database, run.id)
     engine = LateCreateEngine(cleanup_error=True)
 
     async with running_worker(database, repositories, engine) as (_stop, job):
@@ -287,7 +326,7 @@ async def test_database_failure_stops_effects_and_preserves_recoverable_run(data
             await engine.entered.wait()
         raise TaskError(500, '执行数据暂时不可用')
     monkeypatch.setattr(RunRepository, method, unavailable)
-    async with running_worker(database, repositories, engine) as (stop, job):
+    async with running_worker(database, repositories, engine) as (_stop, job):
         assert await asyncio.wait_for(engine.started.get(), 5) == first[1].id
         if failure == 'finish':
             engine.release.put_nowait(None)
@@ -329,24 +368,190 @@ async def test_automatic_commands_are_saved_before_baseline(database, repositori
         await asyncio.wait_for(job, 5)
 
 
-async def test_lost_advisory_connection_cancels_and_cleans_without_new_claim(database, repositories):
+async def test_lost_heartbeat_cancels_and_cleans_without_new_claim(database, repositories, monkeypatch):
     first, second = await enqueue(database, 1), await enqueue(database, 2)
     engine = ControlledEngine()
-    async with running_worker(database, repositories, engine) as (stop, job):
-        assert await asyncio.wait_for(engine.started.get(), 5) == first[1].id
-        async with database.engine.connect() as connection:
-            pids = (await connection.execute(text('''
-                SELECT pid FROM pg_locks WHERE locktype = 'advisory'
-                AND classid = 0 AND objid = :key AND granted
-                AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
-            '''), {'key': LOCK_KEY})).scalars().all()
-            assert len(pids) == 1
-            assert await connection.scalar(text('SELECT pg_terminate_backend(:pid)'), {'pid': pids[0]})
+    monkeypatch.setattr(worker_module, 'HEARTBEAT_SECONDS', 0.05)
+    worker = Worker(database, *repositories, engine=engine, concurrency=1)
+
+    async def fail_heartbeat(worker_id):
+        await engine.started.get()
+        raise TaskError(500, '执行数据暂时不可用')
+
+    monkeypatch.setattr(worker.worker_heartbeats, 'heartbeat', fail_heartbeat)
+    stop = asyncio.Event()
+    job = asyncio.create_task(worker.run(stop))
+    try:
         await asyncio.wait_for(engine.cleanup_started.wait(), 4)
+        await asyncio.wait_for(job, 5)
+    finally:
+        stop.set()
+        engine.release.put_nowait(None)
         await asyncio.wait_for(job, 5)
     assert engine.cancelled.is_set() and engine.cleanups == [first[1].id]
     assert engine.calls == [first[1].id]
-    assert (await RunRepository(database).detail(second[0].id, second[1].id)).status == 'queued'
+    runs = RunRepository(database)
+    assert (await runs.detail(first[0].id, first[1].id)).status == 'running'
+    assert (await runs.detail(second[0].id, second[1].id)).status == 'queued'
+
+
+async def test_two_different_runs_execute_truly_concurrently(database, repositories):
+    first, second = await enqueue(database, 1), await enqueue(database, 2)
+    engine = ControlledEngine()
+    runs = RunRepository(database)
+    async with running_worker(database, repositories, engine, concurrency=2) as (stop, job):
+        started = [await asyncio.wait_for(engine.started.get(), 5) for _ in range(2)]
+        waiting = [await asyncio.wait_for(engine.waiting.get(), 5) for _ in range(2)]
+        assert set(started) == set(waiting) == {first[1].id, second[1].id}
+        assert (await runs.detail(first[0].id, first[1].id)).status == 'running'
+        assert (await runs.detail(second[0].id, second[1].id)).status == 'running'
+        engine.release.put_nowait(None)
+        engine.release.put_nowait(None)
+        for task, run in (first, second):
+            await eventually(
+                lambda task=task, run=run: runs.detail(task.id, run.id),
+                lambda detail: detail.status == 'completed',
+            )
+        stop.set()
+        await asyncio.wait_for(job, 5)
+    assert set(engine.calls) == {first[1].id, second[1].id}
+    assert set(engine.cleanups) == {first[1].id, second[1].id}
+
+
+async def test_worker_never_exceeds_configured_slot_limit(database, repositories):
+    queued = [await enqueue(database, number) for number in (1, 2, 3)]
+    engine = ControlledEngine()
+    runs = RunRepository(database)
+    async with running_worker(database, repositories, engine, concurrency=2) as (stop, job):
+        started = {await asyncio.wait_for(engine.started.get(), 5) for _ in range(2)}
+        assert started == {queued[0][1].id, queued[1][1].id}
+        assert (await runs.detail(queued[2][0].id, queued[2][1].id)).status == 'queued'
+        assert len(engine.calls) == 2
+
+        engine.release.put_nowait(None)
+        assert await asyncio.wait_for(engine.started.get(), 5) == queued[2][1].id
+        assert len(engine.calls) == 3
+        engine.release.put_nowait(None)
+        engine.release.put_nowait(None)
+        for task, run in queued:
+            await eventually(
+                lambda task=task, run=run: runs.detail(task.id, run.id),
+                lambda detail: detail.status == 'completed',
+            )
+        stop.set()
+        await asyncio.wait_for(job, 5)
+
+
+async def test_skip_locked_claims_next_available_run_in_fifo_order(database):
+    first, second = await enqueue(database, 1), await enqueue(database, 2)
+    runs = RunRepository(database)
+    async with database.session() as blocker, blocker.begin():
+        locked = await blocker.scalar(
+            select(RunRow).where(RunRow.id == first[1].id).with_for_update()
+        )
+        assert locked is not None
+        claimed = await asyncio.wait_for(runs.claim(), 5)
+        assert claimed is not None and claimed.id == second[1].id
+        assert (await runs.detail(first[0].id, first[1].id)).status == 'queued'
+        assert (await runs.detail(second[0].id, second[1].id)).status == 'running'
+    claimed = await runs.claim()
+    assert claimed is not None and claimed.id == first[1].id
+
+
+async def test_parallel_claims_preserve_same_task_active_constraint(database):
+    task, other = await approved_task(database, 1), await approved_task(database, 2)
+    runs = RunRepository(database)
+    first, second = await asyncio.gather(
+        runs.create(task.id, make_request(task)),
+        runs.create(other.id, make_request(other)),
+    )
+    with pytest.raises(TaskError) as active:
+        await runs.create(task.id, make_request(task, expected_revision=task.revision + 1))
+    assert active.value.status_code == 409
+
+    claimed = await asyncio.gather(runs.claim(), runs.claim())
+    assert {claim.id for claim in claimed if claim is not None} == {first.id, second.id}
+    assert len({claim.task_id for claim in claimed if claim is not None}) == 2
+    assert await runs.claim() is None
+
+
+async def test_startup_recovery_ignores_unexpired_run_and_takes_expired_run(
+    database, repositories, monkeypatch,
+):
+    monkeypatch.setattr(worker_module, 'RECOVERY_QUIESCE_SECONDS', 0)
+    expired, live = await enqueue(database, 1), await enqueue(database, 2)
+    runs = RunRepository(database)
+    old = await runs.claim()
+    live_claim = await runs.claim()
+    assert old is not None and live_claim is not None
+    assert old.id == expired[1].id and live_claim.id == live[1].id
+    await expire_lease(database, expired[1].id)
+    engine = ControlledEngine()
+
+    async with running_worker(database, repositories, engine) as (stop, job):
+        recovered = await eventually(
+            lambda: runs.detail(expired[0].id, expired[1].id),
+            lambda detail: detail.status == 'interrupted',
+        )
+        assert recovered.finished_at is not None
+        untouched = await runs.detail(live[0].id, live[1].id)
+        assert untouched.status == 'running' and untouched.finished_at is None
+        assert await runs.append_event(
+            live[1].id, live_claim.worker_token, 'assistant', {'text': 'Still owned'},
+        )
+        assert not await runs.append_event(
+            expired[1].id, old.worker_token, 'assistant', {'text': 'Expired owner'},
+        )
+        assert engine.cleanups == [expired[1].id, expired[1].id]
+        assert engine.calls == []
+        stop.set()
+        await asyncio.wait_for(job, 5)
+
+
+async def test_lost_lease_stops_execution_without_terminal_write(database, repositories, monkeypatch):
+    task, run = await enqueue(database)
+    engine = ControlledEngine()
+    monkeypatch.setattr(worker_module, 'LEASE_RENEW_SECONDS', 0.05)
+
+    async def refuse_renewal(*args):
+        return False
+
+    monkeypatch.setattr(RunRepository, 'renew_lease', refuse_renewal)
+    async with running_worker(database, repositories, engine) as (_stop, job):
+        assert await asyncio.wait_for(engine.started.get(), 5) == run.id
+        await asyncio.wait_for(engine.cleanup_started.wait(), 4)
+        await asyncio.wait_for(job, 5)
+    detail = await RunRepository(database).detail(task.id, run.id)
+    assert detail.status == 'running' and detail.finished_at is None
+    assert engine.cancelled.is_set() and engine.cleanups == [run.id]
+
+
+async def test_slot_persistence_failure_cancels_and_cleans_other_slot(
+    database, repositories, monkeypatch,
+):
+    failed, other = await enqueue(database, 1), await enqueue(database, 2)
+    engine = ControlledEngine()
+    runs = RunRepository(database)
+    cancellation_read = RunRepository.cancellation_requested
+    arm_failure = asyncio.Event()
+
+    async def fail_one_cancellation_read(self, run_id, worker_token):
+        if run_id == failed[1].id and arm_failure.is_set():
+            raise TaskError(500, '执行数据暂时不可用')
+        return await cancellation_read(self, run_id, worker_token)
+
+    monkeypatch.setattr(RunRepository, 'cancellation_requested', fail_one_cancellation_read)
+    async with running_worker(database, repositories, engine, concurrency=2) as (_stop, job):
+        waiting = [await asyncio.wait_for(engine.waiting.get(), 5) for _ in range(2)]
+        assert set(waiting) == {failed[1].id, other[1].id}
+        arm_failure.set()
+        await asyncio.wait_for(job, 6)
+
+    failed_detail = await runs.detail(failed[0].id, failed[1].id)
+    other_detail = await runs.detail(other[0].id, other[1].id)
+    assert failed_detail.status == 'running' and failed_detail.finished_at is None
+    assert other_detail.status == 'cancelled' and other_detail.finished_at is not None
+    assert set(engine.cleanups) == {failed[1].id, other[1].id}
 
 
 class DockerSleepEngine:
@@ -399,7 +604,9 @@ async def absent(run_id):
 async def test_real_docker_sleep_cancel_removes_container_before_terminal(database, repositories):
     task, run = await docker_run(database)
     stop = asyncio.Event()
-    job = asyncio.create_task(Worker(database, *repositories, engine=DockerSleepEngine()).run(stop))
+    job = asyncio.create_task(Worker(
+        database, *repositories, engine=DockerSleepEngine(), concurrency=1,
+    ).run(stop))
     try:
         await eventually(lambda: sleeping(run.id), bool, timeout=30)
         await RunRepository(database).cancel(task.id, run.id)
@@ -419,7 +626,11 @@ async def subprocess_worker(url, schema, key):
     stop = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
     try:
-        await Worker(db, SettingsRepository(db), GitHubSettingsRepository(db, SecretStr(key)), engine=DockerSleepEngine()).run(stop)
+        models = SettingsRepository(db, SecretStr(key))
+        await Worker(
+            db, models, GitHubSettingsRepository(db, SecretStr(key)),
+            engine=DockerSleepEngine(), concurrency=1,
+        ).run(stop)
     finally:
         await db.close()
 
@@ -456,6 +667,7 @@ async def test_real_worker_subprocess_exit_and_restart(database, repositories, t
             assert not await absent(run.id)
             # Cancel queued work so recovery can be observed without any tool replay.
             await runs.cancel(other.id, queued.id)
+            await expire_lease(database, run.id)
             restart = await launch_child(database, repositories)
             after = await eventually(lambda: runs.detail(task.id, run.id), lambda value: value.status == 'interrupted', timeout=30)
             assert await absent(run.id)
@@ -474,7 +686,9 @@ async def test_real_container_cleanup_failure_remains_running_until_recovery(dat
     other, queued = await enqueue(database, 2)
     stop = asyncio.Event()
     engine = DockerSleepEngine()
-    job = asyncio.create_task(Worker(database, *repositories, engine=engine).run(stop))
+    job = asyncio.create_task(Worker(
+        database, *repositories, engine=engine, concurrency=1,
+    ).run(stop))
     try:
         await eventually(lambda: sleeping(run.id), bool, timeout=30)
         # Fault injection begins only AFTER Docker proves the real child is running.
@@ -490,6 +704,7 @@ async def test_real_container_cleanup_failure_remains_running_until_recovery(dat
         assert not await absent(run.id)
         assert (await RunRepository(database).detail(other.id, queued.id)).status == 'queued'
         await RunRepository(database).cancel(other.id, queued.id)
+        await expire_lease(database, run.id)
         monkeypatch.setattr(worker_module, 'RECOVERY_QUIESCE_SECONDS', 0)
         recovery_stop = asyncio.Event()
         recovery = asyncio.create_task(Worker(database, *repositories, engine=ExecutionEngine()).run(recovery_stop))
@@ -504,6 +719,39 @@ async def test_real_container_cleanup_failure_remains_running_until_recovery(dat
         await asyncio.wait_for(job, 30)
         await ExecutionEngine().cleanup(run.id)
 
+
+
+async def test_worker_uses_custom_executor_instead_of_planner(database, repositories):
+    model_repository = repositories[0]
+    planner = await model_repository.load()
+    await model_repository.save(
+        planner.model_copy(update={
+            'executor_base_url': 'https://executor.invalid/v1',
+            'executor_model': 'custom-executor',
+        }),
+        api_key=None,
+        executor_api_key='executor-secret',
+    )
+    task, run = await enqueue(database)
+    engine = ControlledEngine()
+    async with running_worker(database, repositories, engine) as (stop, job):
+        assert await asyncio.wait_for(engine.started.get(), 5) == run.id
+        actual = engine.models[0]
+        assert actual.base_url == 'https://executor.invalid/v1'
+        assert actual.model == 'custom-executor'
+        assert actual.api_key == 'executor-secret'
+        assert actual.model != planner.model and actual.api_key != planner.api_key
+        async with database.session() as session:
+            persisted = await session.get(RunRow, run.id)
+            assert persisted.model_endpoint == 'https://executor.invalid/v1'
+            assert persisted.model_name == 'custom-executor'
+        engine.release.put_nowait(None)
+        await eventually(
+            lambda: RunRepository(database).detail(task.id, run.id),
+            lambda value: value.status == 'completed',
+        )
+        stop.set()
+        await asyncio.wait_for(job, 5)
 
 
 async def test_configured_keyless_model_executes_and_completes(database, repositories):
