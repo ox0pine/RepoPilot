@@ -10,13 +10,15 @@ docker compose down
 
 **不要使用 `down -v`，除非明确要删除数据。** 删除 PostgreSQL 卷会清空模型/GitHub 设置、对话、Goal、Run 和日志，重建后需重新配置。
 
-当前只维护现行存储与协议格式，没有旧数据库升级、字段补齐或旧密钥迁移逻辑。来源快照必须含源码上下文；GitHub 密钥只支持完整、匹配的 Ed25519/OpenSSH 格式。普通重启不是清库，不能将“只支持当前格式”理解为可以自动删除数据。
+数据库启动时按 `persistence/migrations/` 的有序 SQL 文件升级，并在 `schema_migrations` 记录版本；初始化事务使用 advisory lock，失败整体回滚。没有历史表的完整 0001 旧库会被标记 baseline 后继续后续迁移，部分或不认识的 schema 会拒绝启动。新增字段只能追加迁移，不能修改已发布 SQL 或清库。来源快照必须含源码上下文；GitHub 密钥只支持完整、匹配的 Ed25519/OpenSSH 格式。普通重启不是清库。
 
 API 每 5 秒回收一次过期的 Goal 生成租约（`status = 'generating'` 且 `generation_deadline` 已过），把任务置为 `generation_failed` 并递增 revision。读取接口不再写库，因此该状态最多滞后约 5 秒；不要据此认为任务仍在生成。
 
-Worker 使用 PostgreSQL session advisory lock 保证单实例，按 FIFO 顺序领取任务。每两秒检查锁连接、每秒检查取消请求；第二个 Worker 会退出。Worker 不配置自动重启，异常停止后应先排查，再显式启动。不要同时运行容器 Worker 和宿主 Worker。
+Worker 以 `FOR UPDATE SKIP LOCKED` 原子领取不同 Run，`WORKER_CONCURRENCY` 默认提供 2 个槽位；每个运行记录有 30 秒租约并每 2 秒续约，Worker token 继续 fence 事件与终态写入。多个 Worker 可以共存，但宿主与 Compose 同时运行会共享同一队列和资源，应明确控制容量。Compose Worker 自动重启；顶部状态使用心跳，超过 6 秒未更新即显示离线。
 
 Redis 只缓存模型列表：运行中缓存读取失败会请求提供方，写入失败不丢弃已获取列表；提供方失败不会回退到过期结果。API 启动时仍要求 Redis 可连接。
+
+依赖缓存卷名为 `repopilot-uv-<仓库摘要>` / `repopilot-npm-<仓库摘要>`，系统不自动清理以免误删。需要释放空间时先停 Worker，用 `docker volume ls` 找到目标仓库对应卷，再仅 `docker volume rm` 明确列出的卷；不要使用会删除其他业务的通用 prune。
 
 ## 查看服务状态
 
@@ -25,20 +27,20 @@ docker compose ps -a
 docker compose logs --tail=100 api worker
 ```
 
-`runtime` 是一次性镜像检查服务，退出码 0 是正常结果。Worker 异常退出后先查看日志、排除问题，再显式启动：
+`runtime` 是一次性镜像检查服务，退出码 0 是正常结果。Compose 会自动重启异常退出的 Worker，但仍应查看日志排除持续故障；主动停止后需显式启动：
 
 ```bash
 docker compose up -d worker
 ```
 
-不要为了让队列继续执行而重复提交 Run。Worker 重启会清理遗留容器并标记中断，不重放结果未知的工具操作。对崩溃时仍为 `running` 的 Run，恢复会先清理一次，等待 65 秒让旧 Worker 的在途 Docker create/start 请求结束，再清理第二次；只有第二次确认成功才写入 `interrupted`，否则保留 `running` 并停止领取新任务。正常停止不会跳过这段恢复清理，因此 Compose 的 Worker `stop_grace_period` 为 180 秒；关闭 Worker 前应为恢复预留时间。
+不要为了让队列继续执行而重复提交 Run。启动恢复只接管租约已过期的 `running` Run，不触碰其他 Worker 的未过期任务。接管先轮换 token、清理一次，等待 65 秒让旧 Worker 的在途 Docker create/start 结束，再清理第二次；只有确认成功才写入 `interrupted`，否则保留 `running` 并停止领取。停止请求不会跳过已开始的恢复清理；Compose 的 `stop_grace_period` 为 180 秒。
 
 ## 常见问题
 
 | 现象 | 检查方向 |
 | --- | --- |
 | API 无法启动 | 核对访问密钥及 PostgreSQL、Redis 连通性；两者都是启动依赖 |
-| Run 一直排队 | 检查 Worker 是否启动、是否被另一实例占用单实例锁 |
+| Run 一直排队 | 查看顶部 Worker 心跳、Worker 日志和槽位是否全部被占用；不要重复提交 Run |
 | 执行镜像不可用 | 核对 `EXECUTION_IMAGE`，按部署步骤重新构建运行镜像 |
 | 模型端点在宿主机，容器访问失败 | 不要使用容器内的 `127.0.0.1`；检查宿主地址解析与监听地址 |
 | GitHub clone 失败 | 已保存私钥时使用 SSH，不自动回退 HTTPS；检查公钥授权与仓库权限 |
@@ -48,6 +50,6 @@ docker compose up -d worker
 
 ## 数据保护
 
-备份应包含 PostgreSQL 业务数据和独立保管的 GitHub 加密主密钥；模型 API Key 当前以明文存于数据库，备份同样需要访问控制。不要把 `.env`、token、私钥或包含凭据的日志附到公开 Issue。
+备份应包含 PostgreSQL 业务数据和独立保管的应用凭据主密钥；GitHub 与模型 API Key 均为 Fernet 密文，但备份仍需同等访问控制。轮换密钥时使用 `current,previous...`，确认旧密文重写后再移除旧项。不要把 `.env`、token、私钥或包含凭据的日志附到公开 Issue。
 
-当前没有旧数据库自动升级流程。更新前应核对[更新日志](../../CHANGELOG.md)，备份数据并确认格式兼容性，不以删除数据卷代替升级。
+更新前核对[更新日志](../../CHANGELOG.md) 并备份数据；启动会自动执行新增 SQL 迁移，不以删除数据卷代替升级。

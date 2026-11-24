@@ -8,7 +8,7 @@ RepoPilot is a self-hosted AI coding workbench for Python, React, and Vue reposi
 
 - Backend layers: FastAPI routes → application services → domain contracts, persistence repositories, and integration adapters. `src/repopilot/api/app.py:create_app` is the composition root; inject dependencies through constructors and router factories.
 - PostgreSQL owns settings, immutable source snapshots, versioned goals, messages, the run queue, events, and results. Redis only caches model lists—it is not the task queue.
-- The API queues approved work. `worker.py` uses a PostgreSQL advisory lock to enforce one active worker, executes Docker work outside database transactions, and persists results. Every run starts from its pinned commit, not a previous run's workspace.
+- The API queues approved work. `worker.py` uses `FOR UPDATE SKIP LOCKED` plus renewable per-run leases and worker-token fencing for configurable concurrency, executes Docker work outside database transactions, and persists results. Startup recovery only claims expired leases. Every run starts from its pinned commit, not a previous run's workspace.
 - `execution/engine.py` coordinates the model/tool loop, checks, and patch capture; `execution/workspace.py` owns Docker isolation and workspace lifecycle. Preserve whole-batch tool validation, hash/version-fenced edits, and confirmed cleanup before terminal run states.
 - Browser → same-origin `/api` → FastAPI, via Vite in development or Nginx in deployment. Vue uses a custom History API router and module-level reactive stores, not Vue Router or Pinia.
 
@@ -71,15 +71,16 @@ Tests require the dedicated-service configuration below; a passing command with 
 ## Important Files
 
 - `src/repopilot/__main__.py`, `cli.py`: API launch; `api/app.py`: dependency composition and resource lifecycle; `worker.py`: execution/recovery entry point.
-- `persistence/tasks.py`, `persistence/runs.py` under `src/repopilot/`: revision-controlled lifecycle, queue ownership, and result persistence. `persistence/database.py` bootstraps tables; do not assume an existing migration workflow.
+- `persistence/tasks.py`, `persistence/runs.py` under `src/repopilot/`: revision-controlled lifecycle, queue ownership, and result persistence. `persistence/database.py` applies ordered SQL resources from `persistence/migrations/`; append a new numbered migration for schema changes, never edit an applied migration or rely on `create_all`.
 - `src/repopilot/execution/tools.py`, `execution/lsp/manager.py`: tool contracts and snapshot-validated semantic edits. `integration/delivery.py`: explicit repair-branch delivery and remote-conflict safeguards.
-- `web/src/App.vue`, `router/index.ts`, `stores/session.ts`, `stores/tasks.ts`: routing, authentication, shared state. `views/ConversationView.vue` and `components/RunPanel.vue`: approval/run polling and uncertain-write handling.
+- `web/src/App.vue`, `router/index.ts`, `stores/session.ts`, `stores/tasks.ts`: routing, authentication, shared state. `views/TaskDetailView.vue` and `components/RunPanel.vue`: approval/run polling and uncertain-write handling.
 - `pyproject.toml`, `environment.yml`, `uv.lock`: Python packaging, the host Conda environment, and the locked dependency set used only by runtime images. `web/package.json`, `web/package-lock.json`, `web/vite.config.ts`: frontend tooling.
 - `compose.yaml`, `deploy/runtime.Dockerfile`: deployment topology and execution toolchain. Start with `docs/development/contributing.md` and `docs/development/architecture.md`; use `docs/reference/security.md` for isolation boundaries.
 
 ## Runtime/Tooling Preferences
 
-- Python `3.12`; host development uses the `repopilot` Conda environment from `environment.yml`, installed editable with the `dev` extra. Do not create a host `.venv`.
+- Python `3.12`; host development and all Python verification use only the dedicated `repopilot` Conda environment from `environment.yml`, installed editable with the `dev` extra. Never run project checks in `base` or another project's environment, and do not create a host `.venv`.
+- Create or repair it with `conda env create --file environment.yml` (or `conda env update --name repopilot --file environment.yml --prune` when it already exists). Remove any temporary/failed Conda environment created for a task with `conda env remove --name <temporary-name>` immediately after use; do not delete unrelated user environments.
 - Frontend uses npm and its committed lockfile, with Node `^20.19.0 || >=22.12.0`; do not replace this with Bun. Use `npm ci` for reproducible installation.
 - `uv.lock` is generated for the API/Worker images only; those images install it with `uv sync --locked`. Run `uv lock` after changing dependency declarations, and keep it aligned with `pyproject.toml`. `environment.yml` needs no version pins beyond Python and pip because pip resolves from `pyproject.toml`.
 - Git, Docker Engine/Compose, PostgreSQL, and Redis are required for the complete workflow. The worker mounts the Docker socket: deploy only on a trusted host, and never expose control-plane credentials to task containers.

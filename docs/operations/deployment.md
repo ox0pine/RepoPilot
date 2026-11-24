@@ -38,7 +38,7 @@
 | `api` | FastAPI、鉴权与业务接口 | `8000` |
 | `postgres` | 设置、任务、方案、执行记录及成果 | `5432` |
 | `redis` | 模型列表缓存，TTL 300 秒 | `6379` |
-| `worker` | 单实例、顺序领取并执行 Run | 无 |
+| `worker` | 按 `WORKER_CONCURRENCY` 多槽位领取并执行不同 Run | 无 |
 | `runtime` | 构建执行镜像并检查 Python 后退出 | 无 |
 
 所有宿主端口默认绑定 `127.0.0.1`。API 启动要求 PostgreSQL 和 Redis 均可连接；Redis 使用独立数据卷与 AOF，但不是执行队列或业务数据权威存储。

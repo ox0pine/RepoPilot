@@ -24,8 +24,11 @@ test -f .env || cp .env.example .env
 | `POSTGRES_DB` | `repopilot` | Compose 数据库名 |
 | `DATABASE_URL` | 示例使用 `postgresql+asyncpg://…@127.0.0.1:5432/repopilot` | 宿主 API/Worker 的数据库连接；用户、密码、端口必须与实际数据库一致 |
 | `REDIS_URL` | `redis://127.0.0.1:6379/0` | 宿主 API 的模型列表缓存连接 |
-| `GITHUB_CREDENTIALS_KEY` | 空 | 保存和使用 GitHub 凭据前必须设置稳定的 Fernet 主密钥 |
+| `GITHUB_CREDENTIALS_KEY` | 空 | 应用级凭据主密钥；加密 GitHub 凭据与模型 API Key，轮换时为 `current,previous...` |
 | `EXECUTION_IMAGE` | `repopilot-dev:local` | 服务端执行镜像标签，同时用于 Compose 的 runtime 构建；不是任务表单参数 |
+| `WORKER_CONCURRENCY` | `2` | 每个 Worker 的并发槽位数，允许 1–8；不同 Run 通过行锁与租约隔离 |
+| `EXECUTION_BASELINE_TIMEOUT` | `180` | 基准检查秒数，允许 1–300；超时仍停止容器，不自动重试 |
+| `EXECUTION_FINAL_TIMEOUT` | `300` | 最终检查秒数，允许 1–300；与普通 Agent shell 的 60 秒上限独立 |
 | `WEB_PORT` | `8081` | Compose 前端宿主端口 |
 | `API_PORT` | `8000` | Compose API 宿主端口 |
 | `POSTGRES_PORT` | `5432` | Compose PostgreSQL 宿主端口 |
@@ -37,7 +40,7 @@ Compose 直接给 API/Worker 注入容器网络中的数据库和 Redis 地址�
 
 数据库 URL 中的特殊字符需要 URL 编码。Compose 将 `POSTGRES_PASSWORD` 直接拼入连接 URL，建议使用足够长的随机字母数字密码，避免 URI 分隔符造成解析错误。
 
-## 生成 GitHub 加密主密钥
+## 生成应用凭据加密主密钥
 
 已有开发环境时，在安全终端运行：
 
@@ -54,7 +57,9 @@ docker compose run --rm --no-deps api python -c 'from cryptography.fernet import
 
 运行 Compose 命令前须已填写 `POSTGRES_PASSWORD` 和 `API_TOKEN`，以通过配置解析。把生成结果写入 `.env` 的 `GITHUB_CREDENTIALS_KEY`，然后启动服务。不要公开终端输出。
 
-该密钥加密 GitHub token 和私钥，应独立备份，并在 API 和 Worker 间保持一致。更换密钥不会迁移已有密文，丢失原密钥后无法解密旧凭据。模型 API Key 当前不使用此加密机制，而是明文存于 PostgreSQL。
+该密钥加密 GitHub token、私钥和模型 API Key，应独立备份，并在 API 和 Worker 间保持一致。启动时会把旧版本保存的明文模型 Key 一次性迁移为带 `enc:v1:` 前缀的密文；已有非空模型 Key 时，缺少原主密钥会阻止启动。
+
+轮换时把新密钥放在逗号列表第一项，旧密钥依次放在后面，例如 `current,previous`。所有新写入只使用第一项，读取通过 MultiFernet 尝试旧密钥；确认旧密文均已由一次保存或旧明文迁移重写后，再移除旧密钥。不要包含空段，不要公开终端输出。
 
 ## 容器访问宿主模型服务
 

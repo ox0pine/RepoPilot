@@ -48,9 +48,9 @@ def make_goal(**overrides) -> GoalContent:
 
 
 def make_request(task: TaskDetail, **changes) -> CreateRunRequest:
-    values = dict(
-        expected_revision=task.revision, goal_version=task.current_goal_version,
-    )
+    values = {
+        'expected_revision': task.revision, 'goal_version': task.current_goal_version,
+    }
     values.update(changes)
     return CreateRunRequest(**values)
 

@@ -4,8 +4,8 @@
 
 这些设置在 Web 工作台中保存，所有持有访问密钥的成员共享。部署前先配置[环境变量](environment.md)。
 
-1. 在模型设置中填写 Chat Completions 端点和 API Key，刷新模型列表、选择模型并保存。支持无需 API Key 的端点。
-2. 同一端点省略 API Key 时保留已保存密钥；更换端点不会复用旧密钥。模型列表按端点与密钥隔离，在 Redis 中缓存 300 秒。
+1. 模型设置分为方案 Planner 与执行 Executor；Executor 默认可继承 Planner，也可配置独立端点、API Key 和模型。两者使用 OpenAI 兼容的流式 Chat Completions，连接/空闲读取超时分别 10/180 秒，不保存思维链。免密端点可留空 Key。
+2. 两个角色的 Key 都加密保存且不回显。同一角色、同一端点省略 Key 时保留已保存密钥；更换端点不复用旧 Key。模型刷新按角色选择凭据，并按端点与 Key 在 Redis 隔离缓存 300 秒。
 3. 保存 GitHub token。私有仓库建议使用限定仓库的 fine-grained token：来源与执行需要 `Contents: Read-only` 和 `Issues: Read-only`；显式提交修复分支还需要 `Contents: Read and write`。组织可能另需批准。
 
 保存 GitHub token 只做本地加密持久化，不发起 GitHub 写入，也不等于已经验证仓库权限。来源访问在创建对话时校验；只有用户在已完成 Run 上显式点击提交修复分支才会写入仓库。

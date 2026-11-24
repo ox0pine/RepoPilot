@@ -9,7 +9,6 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from repopilot.integration.github import GitHubAPIError, GitHubClient
 
-
 TOKEN = "github-registration-test-token-not-a-real-credential"
 INVALID_RESPONSE = "GitHub returned an invalid response"
 NETWORK_ERROR = "Unable to contact GitHub; the result may be unknown. Try again to check the key"

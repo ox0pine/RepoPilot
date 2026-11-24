@@ -27,7 +27,7 @@
 
 RepoPilot 是面向 Python、React 和 Vue 仓库的自托管 AI 编码工作台。它将 GitHub 仓库、固定 commit 和 Issue 绑定为任务来源，先生成实施方案，经人工批准后在 Docker 中修改代码并运行检查，最后集中展示日志、报告和代码差异。
 
-你可以下载补丁，或再次确认后将成果提交为自己仓库的修复分支。RepoPilot 不会自动创建、批准或合并 Pull Request，方案审批、结果审阅与最终交付始终由人控制。
+你可以下载补丁，或再次确认后将成果提交到有写权限的 GitHub 仓库修复分支。RepoPilot 不会自动创建、批准或合并 Pull Request，方案审批、结果审阅与最终交付始终由人控制。
 
 <p align="center">
   <img src="docs/images/workbench-diff.png" alt="RepoPilot 审阅页，展示执行状态、检查结果和按文件分组的代码差异" width="100%">
@@ -38,9 +38,9 @@ RepoPilot 是面向 Python、React 和 Vue 仓库的自托管 AI 编码工作台
 - **固定任务来源**：校验 GitHub 仓库、完整 commit SHA 和同仓库 Issue，保存不可变的来源快照与有限的源码上下文。
 - **先审方案，再执行**：支持方案生成、反馈修订和版本记录，只有点击“批准并执行”后才会排队运行。
 - **自动准备环境**：识别 Python 和 Node.js 前端项目，根据项目声明与锁文件准备依赖、语言服务器和已有检查，无需手填命令。
-- **隔离执行与检查**：Worker 在受限 Docker 容器中顺序执行任务，支持状态轮询、日志查看和取消。
-- **可审阅的成果**：展示实际命令、退出码、报告和 Diff，支持下载 Patch 与执行记录。
-- **显式交付**：审阅后将非空 Patch 提交到自己的 GitHub 仓库修复分支，不自动创建 PR、批准或合并。
+- **隔离执行与检查**：Worker 以可配置槽位在受限 Docker 容器中执行不同任务，支持增量时间线、取消和崩溃租约恢复。
+- **可审阅的成果**：展示实际命令、退出码、Token、报告和懒渲染 Diff，支持下载 Patch 与执行记录。
+- **显式交付**：审阅后将非空 Patch 异步提交到有写权限的个人或组织仓库修复分支，不自动创建 PR、批准或合并。
 
 ## 工作流程
 
@@ -73,7 +73,7 @@ test -f .env || cp .env.example .env
 
 - `POSTGRES_PASSWORD`：设置为自己的数据库密码。
 - `API_TOKEN`：设置为随机长字符串，用于登录工作台。
-- `GITHUB_CREDENTIALS_KEY`：按照[配置指南](docs/configuration/environment.md)生成，用于加密 GitHub 凭据。请独立备份，后续不要随意更换。
+- `GITHUB_CREDENTIALS_KEY`：按照[配置指南](docs/configuration/environment.md)生成，用于加密 GitHub 与模型凭据。请独立备份，轮换时保留旧密钥直至旧密文完成重写。
 
 已有本地副本时无需重复克隆；配置命令会保留现有 `.env`。
 
@@ -89,7 +89,7 @@ docker compose ps -a
 ### 3. 创建第一个任务
 
 1. 在设置中配置模型端点、API Key（如需要）和模型，再保存 GitHub token。权限要求见[外部服务设置](docs/configuration/integrations.md)。
-2. 填写 GitHub HTTPS 仓库地址、完整 40 位 commit SHA 和同仓库 Issue 链接。
+2. 粘贴 GitHub Issue 自动填充仓库；解析分支/默认分支 HEAD 或填写完整 40 位 commit SHA，确认后创建。
 3. 审阅生成的方案，必要时提交反馈，然后点击“批准并执行”。
 4. 查看执行结果与代码变更，下载补丁，或单独点击“提交修复分支”。
 
@@ -111,7 +111,7 @@ docker compose ps -a
 - 当前支持 Python 和 Node.js 前端项目，不支持其他语言执行器、执行中反馈或继承前次修改。
 - 依赖准备可能联网下载并执行第三方安装脚本；模型工具执行阶段断网。沙箱不等于对任意恶意代码的绝对安全保证。
 - 所有持有访问密钥的成员共享工作台数据与凭据，不提供多租户隔离。
-- GitHub token 和私钥加密保存；模型 API Key 当前以明文存储在数据库中，请保护数据库与备份。
+- GitHub token/私钥和 Planner/Executor 模型 API Key 均加密保存并支持密钥轮换；仍需保护数据库与备份。
 - 日常停止使用 `docker compose down` 以保留数据卷；除非明确要删除数据，否则不要使用 `docker compose down -v`。
 
 ## 参与贡献

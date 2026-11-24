@@ -38,6 +38,7 @@ Vite 默认将 `/api` 代理到 `127.0.0.1:8000`；切换到宿主 API 前确认
 ### 验证命令
 
 ```bash
+npm --prefix web test
 npm --prefix web run build
 conda run -n repopilot ruff check src tests
 ```
@@ -50,7 +51,7 @@ TEST_REDIS_URL='redis://127.0.0.1:测试Redis端口/0' \
 REPOPILOT_DOCKER_TESTS=1 conda run -n repopilot python -m pytest tests -q
 ```
 
-GitHub/模型协议测试使用注入的 HTTP transport，生产默认真实网络；真实 Docker 场景由 `REPOPILOT_DOCKER_TESTS=1` 启用。缺少服务而跳过测试不算验证通过。前端构建包含 `vue-tsc` 和 Vite，当前没有独立前端测试或 lint 脚本。历史测试计数和已知告警见 [更新日志](../../CHANGELOG.md)，不作为当前自动通过的保证。
+GitHub/模型协议测试使用注入的 HTTP transport，生产默认真实网络；真实 Docker 场景由 `REPOPILOT_DOCKER_TESTS=1` 启用。缺少服务而跳过测试不算验证通过。前端使用 Vitest 覆盖 Patch 解析、来源输入和增量事件合并等纯逻辑；构建包含 `vue-tsc` 和 Vite。历史测试计数见 [更新日志](../../CHANGELOG.md)，不作为当前自动通过的保证。
 
 ## 提交改动
 

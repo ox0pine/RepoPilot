@@ -6,6 +6,20 @@
 
 ## 未发布
 
+### Agent 效能、实时工作台与长期演进
+
+- 容器搜索改用有界 `rg --fixed-strings --json`，显式排除依赖/VCS目录并安全截断长行；新增 `list_files`/`delete_file`，删除仍需文件 hash。普通工具复用长驻 Helper，避免反复 `docker exec` 和 LSP 冷启动。uv/npm 使用按仓库 URL 隔离的 named volumes，不挂宿主目录、不跨仓库共享。
+- Goal 与执行模型改用 SSE，连接/空闲读取超时为 10/180 秒，不再使用 60 秒总超时；最终响应仍严格校验，思维链不保存。执行上下文保留最近四个完整批次，旧输出折叠为有界事实，并固定维护修改文件/失败尝试；单轮 128 KiB、累计 2 MiB 预算不变。baseline/final 检查分别默认 180/300 秒，可通过环境配置。
+- 新增 Planner/Executor 分角色模型设置，Executor 默认可继承 Planner；两份 API Key 与 GitHub 凭据统一使用 Fernet/`MultiFernet` 加密和轮换。启动会把旧模型明文 Key 迁移为 `enc:v1:` 密文；已有非空 Key 时必须提供原主密钥。
+- 数据库改为有序 SQL 迁移与 `schema_migrations`，0001 覆盖原有 schema，0002–0006 分别加入任务归档、Worker 心跳、Run 租约、Executor 设置和交付模板。完整旧库可 baseline 后继续升级，部分/未知 schema 和失败迁移安全回滚。
+- Worker 移除全局单实例执行锁，改用 `FOR UPDATE SKIP LOCKED`、30 秒可续约 Run 租约和现有 token fencing；`WORKER_CONCURRENCY=2` 默认支持两槽，允许 1–8。启动只接管过期租约，保留两阶段容器清理，停止请求不跳过恢复。心跳经 `/api/health` 和顶部状态显示，Compose 自动重启 Worker。
+- 任务列表聚合最新 Run/交付状态，支持仓库筛选、搜索、归档/恢复和 revision-fenced 删除。新建任务可从 Issue 填充仓库并解析分支/默认分支 HEAD；来源快照有界纳入最新与维护者评论。
+- Run 读详情/增量 progress 不再争抢行写锁；前端时间线显示阶段、轮次、工具耗时与 Token，活跃轮询不重复传输 Patch。Diff 支持 C-quoted/空格路径、重命名和二进制，按文件折叠并每批最多 300 行懒展开。
+- 交付按仓库 `permissions.push` 支持有写权的组织仓库；POST 202 后在请求外执行 Git，保留单飞、租约和远端冲突核对。分支/Commit 默认带入 Issue、Run、Goal，可显式使用受控模板，失败只手动重试，不创建 PR 或合并。
+- 新增 GitHub Actions（Ruff、后端 pytest、真实 Docker 场景、Vitest、前端构建）以及 Patch、增量事件、来源输入和 store 竞态测试。全仓 Ruff 基线告警清零。专用 `repopilot` Conda 环境补入 ripgrep；临时测试服务环境和数据在验证后删除。
+
+验证：独立临时 PostgreSQL/Redis 上全量后端 `671 passed, 55 skipped`（当前用户无 Docker socket 权限，未启用真实 Docker 场景）；全仓 Ruff 通过；前端 `19 passed`，`npm ci`、生产构建与 Compose 配置通过。真实浏览器覆盖登录、任务聚合/搜索、Worker 离线、Run 时间线/Token、Patch 展开、Issue 自动填充及 390px 无横向溢出。测试中的 DSA 公钥用例仍产生一条上游弃用警告。
+
 ### Worker 恢复与交付异常边界修复
 
 - Worker 启动恢复改为两阶段容器确认：先清理现存容器，再等待 65 秒（覆盖旧 Docker CLI 最长 60 秒请求和锁丢失检测），再次清理后才写入 `interrupted`。旧 Worker 已提交但延迟可见的 create/start 不再因第一次扫描为空而被误认为清理完成；第二次清理失败仍保留 `running`。停止请求只阻止领取新任务，不跳过恢复清理。
