@@ -11,10 +11,10 @@ import pytest
 import pytest_asyncio
 from redis.asyncio import Redis
 
+import repopilot.integration.models as models_module
 from repopilot.application.settings import SettingsService
 from repopilot.integration.cache import ModelCache
 from repopilot.integration.models import ModelProviderError
-import repopilot.integration.models as models_module
 from repopilot.persistence.settings import StoredModelSettings
 
 
@@ -47,7 +47,11 @@ async def model_cache(monkeypatch):
     )
 
     async def load():
-        return StoredModelSettings(base_url=base_url, api_key=tokens[0])
+        return StoredModelSettings(
+            base_url=base_url, model='planner-model', api_key=tokens[0],
+            executor_base_url=base_url, executor_model='executor-model',
+            executor_api_key=tokens[1],
+        )
 
     service = SettingsService(SimpleNamespace(load=load), cache)
     try:
@@ -78,6 +82,29 @@ async def test_cache_hit_avoids_provider_request(model_cache):
     ) == ['model-original']
     assert fixture.requests == [
         (fixture.base_url + '/models', 'Bearer ' + fixture.tokens[0]),
+    ]
+
+
+async def test_refresh_role_selects_saved_key_and_keeps_separate_cache_entries(model_cache):
+    fixture = model_cache
+    assert await fixture.service.refresh_models(
+        base_url=fixture.base_url, api_key=None,
+    ) == ['model-original']
+    fixture.provider['models'] = ['model-executor']
+    assert await fixture.service.refresh_models(
+        base_url=fixture.base_url, api_key=None, role='executor',
+    ) == ['model-executor']
+
+    fixture.provider['status'] = 503
+    assert await fixture.service.refresh_models(
+        base_url=fixture.base_url, api_key=None, role='planner',
+    ) == ['model-original']
+    assert await fixture.service.refresh_models(
+        base_url=fixture.base_url, api_key=None, role='executor',
+    ) == ['model-executor']
+    assert fixture.requests == [
+        (fixture.base_url + '/models', 'Bearer ' + fixture.tokens[0]),
+        (fixture.base_url + '/models', 'Bearer ' + fixture.tokens[1]),
     ]
 
 

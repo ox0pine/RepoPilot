@@ -3,13 +3,21 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 
 from repopilot.api.security import require_auth
-from repopilot.application.settings import InvalidSettingsError, SettingsService
-from repopilot.domain.settings import ModelSettingsUpdate, PublicModelSettings
-from repopilot.persistence.settings import SettingsStorageError
-from repopilot.application.settings import GitHubSettingsService
-from repopilot.domain.settings import GitHubAuthorizationResult, GitHubSettingsUpdate, PublicGitHubSettings, InvalidGitHubSettingsError
+from repopilot.application.settings import (
+    GitHubSettingsService,
+    InvalidSettingsError,
+    SettingsService,
+)
+from repopilot.domain.settings import (
+    GitHubAuthorizationResult,
+    GitHubSettingsUpdate,
+    InvalidGitHubSettingsError,
+    ModelSettingsUpdate,
+    PublicGitHubSettings,
+    PublicModelSettings,
+)
 from repopilot.integration.github import GitHubAPIError
-from repopilot.persistence.settings import GitHubEncryptionUnavailableError
+from repopilot.persistence.settings import GitHubEncryptionUnavailableError, SettingsStorageError
 
 
 def build_router(service: SettingsService, github_service: GitHubSettingsService) -> APIRouter:
@@ -25,7 +33,12 @@ def build_router(service: SettingsService, github_service: GitHubSettingsService
     @router.put("/model", response_model=PublicModelSettings)
     async def update_model_settings(payload: ModelSettingsUpdate) -> PublicModelSettings:
         try:
-            return await service.update(base_url=payload.base_url, api_key=payload.api_key, model=payload.model)
+            return await service.update(
+                base_url=payload.base_url, api_key=payload.api_key, model=payload.model,
+                executor_base_url=payload.executor_base_url,
+                executor_model=payload.executor_model,
+                executor_api_key=payload.executor_api_key,
+            )
         except InvalidSettingsError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         except SettingsStorageError:

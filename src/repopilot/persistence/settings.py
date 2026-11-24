@@ -1,28 +1,112 @@
 from __future__ import annotations
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import InvalidToken, MultiFernet
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from repopilot.domain.settings import (
-    GitHubSettingsUpdate, InvalidGitHubSettingsError, ModelSettings, ensure_ssh_pair, resolve_api_key,
-    validate_ssh_pair, normalize_github_api_token,
+    GitHubSettingsUpdate,
+    InvalidGitHubSettingsError,
+    ModelSettings,
+    ensure_ssh_pair,
+    normalize_github_api_token,
+    resolve_api_key,
+    validate_ssh_pair,
 )
+from repopilot.persistence.credentials import InvalidCredentialsKeyError, build_credentials_cipher
 from repopilot.persistence.database import Database, GitHubSettingsRow, ModelSettingsRow
 
 
 class StoredModelSettings(ModelSettings):
     api_key: str = Field(default="", repr=False)
+    executor_api_key: str = Field(default="", repr=False)
+
+    def executor_settings(self) -> StoredModelSettings:
+        """Return the effective execution settings without persisting inherited values."""
+        if not self.executor_base_url:
+            return self
+        return StoredModelSettings(
+            base_url=self.executor_base_url,
+            model=self.executor_model,
+            api_key=self.executor_api_key,
+        )
 
 
 class SettingsStorageError(Exception):
     pass
 
 
+class GitHubEncryptionUnavailableError(Exception):
+    def __init__(self) -> None:
+        super().__init__('Configure a valid GITHUB_CREDENTIALS_KEY to use GitHub settings')
+
+
+class ModelEncryptionUnavailableError(GitHubEncryptionUnavailableError, SettingsStorageError):
+    def __init__(self) -> None:
+        SettingsStorageError.__init__(
+            self, 'Configure a valid GITHUB_CREDENTIALS_KEY to use model settings'
+        )
+
+
+MODEL_API_KEY_ENCRYPTION_PREFIX = "enc:v1:"
+
+
 class SettingsRepository:
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, encryption_key: SecretStr | None = None) -> None:
         self.database = database
+        self.encryption_key = encryption_key
+        self._fernet: MultiFernet | None = None
+
+    def _cipher(self) -> MultiFernet:
+        if self._fernet is None:
+            try:
+                self._fernet = build_credentials_cipher(self.encryption_key)
+            except InvalidCredentialsKeyError:
+                raise ModelEncryptionUnavailableError() from None
+        return self._fernet
+
+    def _decrypt_saved_api_key(self, value: str) -> str:
+        if not value:
+            return ""
+        cipher = self._cipher()
+        if not value.startswith(MODEL_API_KEY_ENCRYPTION_PREFIX):
+            raise SettingsStorageError("Saved model settings require API key migration")
+        try:
+            token = value.removeprefix(MODEL_API_KEY_ENCRYPTION_PREFIX)
+            return cipher.decrypt(token.encode("ascii")).decode("utf-8")
+        except (InvalidToken, ValueError, TypeError):
+            raise SettingsStorageError(
+                "Unable to decrypt saved model settings; check GITHUB_CREDENTIALS_KEY"
+            ) from None
+
+    def _encrypt_api_key(self, value: str) -> str:
+        if not value:
+            return ""
+        try:
+            encrypted = self._cipher().encrypt(value.encode("utf-8")).decode("ascii")
+            return MODEL_API_KEY_ENCRYPTION_PREFIX + encrypted
+        except (ValueError, TypeError):
+            raise SettingsStorageError("Unable to encrypt saved model settings") from None
+
+    async def initialize(self) -> None:
+        try:
+            async with self.database.session() as session, session.begin():
+                row = await session.scalar(
+                    select(ModelSettingsRow).where(ModelSettingsRow.id == 1).with_for_update()
+                )
+                if row is None:
+                    raise SettingsStorageError("Saved model settings are unavailable")
+                for field in ("api_key", "executor_api_key"):
+                    value = getattr(row, field)
+                    if not value:
+                        continue
+                    if value.startswith(MODEL_API_KEY_ENCRYPTION_PREFIX):
+                        self._decrypt_saved_api_key(value)
+                    else:
+                        setattr(row, field, self._encrypt_api_key(value))
+        except (SQLAlchemyError, OSError):
+            raise SettingsStorageError("Unable to initialize model settings") from None
 
     async def load(self) -> StoredModelSettings:
         try:
@@ -32,12 +116,24 @@ class SettingsRepository:
             raise SettingsStorageError("Unable to read saved model settings") from None
         if row is None:
             raise SettingsStorageError("Saved model settings are unavailable")
+        api_key = self._decrypt_saved_api_key(row.api_key)
+        executor_api_key = self._decrypt_saved_api_key(row.executor_api_key)
         try:
-            return StoredModelSettings(base_url=row.base_url, model=row.model, api_key=row.api_key)
+            return StoredModelSettings(
+                base_url=row.base_url,
+                model=row.model,
+                api_key=api_key,
+                executor_base_url=row.executor_base_url,
+                executor_model=row.executor_model,
+                executor_api_key=executor_api_key,
+            )
         except ValueError:
             raise SettingsStorageError("Saved model settings are invalid") from None
 
-    async def save(self, settings: ModelSettings, api_key: str | None) -> StoredModelSettings:
+    async def save(
+        self, settings: ModelSettings, api_key: str | None,
+        executor_api_key: str | None = None,
+    ) -> StoredModelSettings:
         try:
             async with self.database.session() as session:
                 async with session.begin():
@@ -46,14 +142,30 @@ class SettingsRepository:
                     )
                     if row is None:
                         raise SettingsStorageError("Saved model settings are unavailable")
+                    saved_api_key = self._decrypt_saved_api_key(row.api_key)
+                    saved_executor_api_key = self._decrypt_saved_api_key(row.executor_api_key)
                     token = resolve_api_key(
                         base_url=settings.base_url, api_key=api_key,
-                        saved_base_url=row.base_url, saved_api_key=row.api_key,
+                        saved_base_url=row.base_url, saved_api_key=saved_api_key,
                     )
+                    if settings.executor_base_url:
+                        executor_token = resolve_api_key(
+                            base_url=settings.executor_base_url, api_key=executor_api_key,
+                            saved_base_url=row.executor_base_url,
+                            saved_api_key=saved_executor_api_key,
+                        )
+                    else:
+                        executor_token = ""
                     row.base_url = settings.base_url
                     row.model = settings.model
-                    row.api_key = token
-                    saved = StoredModelSettings(**settings.model_dump(), api_key=token)
+                    row.api_key = self._encrypt_api_key(token)
+                    row.executor_base_url = settings.executor_base_url
+                    row.executor_model = settings.executor_model
+                    row.executor_api_key = self._encrypt_api_key(executor_token)
+                    saved = StoredModelSettings(
+                        **settings.model_dump(exclude={'api_key', 'executor_api_key'}),
+                        api_key=token, executor_api_key=executor_token,
+                    )
                 return saved
         except (SQLAlchemyError, OSError):
             raise SettingsStorageError("Unable to save model settings") from None
@@ -65,29 +177,21 @@ class StoredGitHubSettings(BaseModel):
     api_token: SecretStr
 
 
-class GitHubEncryptionUnavailableError(Exception):
-    def __init__(self) -> None:
-        super().__init__('Configure a valid GITHUB_CREDENTIALS_KEY to use GitHub settings')
-
-
 class GitHubSettingsRepository:
     def __init__(self, database: Database, encryption_key: SecretStr | None) -> None:
         self.database = database
         self.encryption_key = encryption_key
-        self._fernet: Fernet | None = None
+        self._fernet: MultiFernet | None = None
 
-    def _cipher(self) -> Fernet:
+    def _cipher(self) -> MultiFernet:
         if self._fernet is None:
             try:
-                key = self.encryption_key.get_secret_value() if self.encryption_key else ''
-                if not key.strip():
-                    raise ValueError
-                self._fernet = Fernet(key.encode('ascii'))
-            except (ValueError, TypeError):
+                self._fernet = build_credentials_cipher(self.encryption_key)
+            except InvalidCredentialsKeyError:
                 raise GitHubEncryptionUnavailableError() from None
         return self._fernet
 
-    def _stored(self, row: GitHubSettingsRow | None, cipher: Fernet) -> StoredGitHubSettings:
+    def _stored(self, row: GitHubSettingsRow | None, cipher: MultiFernet) -> StoredGitHubSettings:
         if row is None:
             raise SettingsStorageError('Saved GitHub settings are unavailable')
         try:

@@ -1,12 +1,25 @@
 from __future__ import annotations
 
-from repopilot.domain.settings import ModelSettings, PublicModelSettings, resolve_api_key
+from typing import Literal
+
+from repopilot.domain.settings import (
+    GitHubAuthorizationResult,
+    GitHubSettingsUpdate,
+    InvalidGitHubSettingsError,
+    ModelSettings,
+    PublicGitHubSettings,
+    PublicModelSettings,
+    resolve_api_key,
+)
 from repopilot.integration.cache import ModelCache
-from repopilot.integration.models import fetch_models
-from repopilot.persistence.settings import SettingsRepository, StoredModelSettings
-from repopilot.domain.settings import GitHubAuthorizationResult, GitHubSettingsUpdate, PublicGitHubSettings, InvalidGitHubSettingsError
 from repopilot.integration.github import GitHubClient
-from repopilot.persistence.settings import GitHubSettingsRepository, StoredGitHubSettings
+from repopilot.integration.models import fetch_models
+from repopilot.persistence.settings import (
+    GitHubSettingsRepository,
+    SettingsRepository,
+    StoredGitHubSettings,
+    StoredModelSettings,
+)
 
 
 class InvalidSettingsError(Exception):
@@ -24,29 +37,48 @@ class SettingsService:
             base_url=settings.base_url,
             model=settings.model,
             api_key_configured=bool(settings.api_key),
+            executor_base_url=settings.executor_base_url,
+            executor_model=settings.executor_model,
+            executor_api_key_configured=bool(settings.executor_api_key),
         )
 
     async def public(self) -> PublicModelSettings:
         return self._public(await self.repository.load())
 
-    def _validate(self, base_url: str, model: str = "") -> ModelSettings:
+    def _validate(
+        self, base_url: str, model: str = "",
+        executor_base_url: str = "", executor_model: str = "",
+    ) -> ModelSettings:
         try:
-            return ModelSettings(base_url=base_url, model=model)
+            return ModelSettings(
+                base_url=base_url, model=model,
+                executor_base_url=executor_base_url, executor_model=executor_model,
+            )
         except ValueError:
             raise InvalidSettingsError("Invalid model settings: use an HTTP or HTTPS URL without credentials, query, or fragment") from None
 
-    async def update(self, *, base_url: str, api_key: str | None, model: str) -> PublicModelSettings:
-        validated = self._validate(base_url, model)
-        saved = await self.repository.save(validated, api_key)
+    async def update(
+        self, *, base_url: str, api_key: str | None, model: str,
+        executor_base_url: str = "", executor_model: str = "",
+        executor_api_key: str | None = None,
+    ) -> PublicModelSettings:
+        validated = self._validate(base_url, model, executor_base_url, executor_model)
+        saved = await self.repository.save(validated, api_key, executor_api_key)
         return self._public(saved)
 
-    async def refresh_models(self, *, base_url: str, api_key: str | None) -> list[str]:
+    async def refresh_models(
+        self, *, base_url: str, api_key: str | None,
+        role: Literal["planner", "executor"] = "planner",
+    ) -> list[str]:
         normalized_url = self._validate(base_url).base_url
         saved = await self.repository.load() if api_key is None else None
+        role_settings = (
+            saved.executor_settings() if saved is not None and role == "executor" else saved
+        )
         token = resolve_api_key(
             base_url=normalized_url, api_key=api_key,
-            saved_base_url=saved.base_url if saved is not None else normalized_url,
-            saved_api_key=saved.api_key if saved is not None else "",
+            saved_base_url=role_settings.base_url if role_settings is not None else normalized_url,
+            saved_api_key=role_settings.api_key if role_settings is not None else "",
         )
         cached = await self.cache.get(normalized_url, token)
         if cached is not None:

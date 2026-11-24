@@ -15,7 +15,9 @@ def build_router(service: SettingsService) -> APIRouter:
     @router.post("/refresh")
     async def refresh_models(payload: ModelRefreshRequest) -> dict[str, list[str]]:
         try:
-            models = await service.refresh_models(base_url=payload.base_url, api_key=payload.api_key)
+            models = await service.refresh_models(
+                base_url=payload.base_url, api_key=payload.api_key, role=payload.role,
+            )
         except InvalidSettingsError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         except ModelProviderError as error:

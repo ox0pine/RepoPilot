@@ -2,16 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import asynccontextmanager
 import json
+from contextlib import asynccontextmanager
 
-from cryptography.fernet import Fernet
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed25519, rsa
 import httpx
-from pydantic import SecretStr, ValidationError
 import pytest
 import pytest_asyncio
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed25519, rsa
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import event, select, text
 
 from repopilot.domain.settings import (
@@ -27,9 +27,6 @@ from repopilot.persistence.settings import (
     GitHubSettingsRepository,
     SettingsStorageError,
 )
-
-
-
 
 MARKER_TOKEN = "test-github-token-not-a-real-credential"
 
@@ -201,6 +198,22 @@ async def test_generated_pair_encrypted_and_reused_after_restart(database, repos
     replaced = await stored_row(database)
     assert replaced[:2] == first[:2]
     assert cipher.decrypt(replaced[2].encode()) == b'replacement-token'
+
+
+async def test_previous_master_key_decrypts_and_updates_use_current(database, encryption_key):
+    previous = GitHubSettingsRepository(database, SecretStr(encryption_key.decode()))
+    saved = await previous.save(GitHubSettingsUpdate(api_token=MARKER_TOKEN))
+    current_key = Fernet.generate_key()
+    rotated = GitHubSettingsRepository(
+        database, SecretStr(f"{current_key.decode()},{encryption_key.decode()}")
+    )
+
+    assert await rotated.load() == saved
+    await rotated.save(GitHubSettingsUpdate(api_token="rotated-token"))
+    stored = await stored_row(database)
+    assert Fernet(current_key).decrypt(stored[2].encode()) == b"rotated-token"
+    with pytest.raises(InvalidToken):
+        Fernet(encryption_key).decrypt(stored[2].encode())
 
 
 @pytest.mark.parametrize('algorithm', ['rsa', 'ecdsa'])
@@ -509,21 +522,33 @@ async def test_upstream_unauthorized_preserves_local_configuration_and_session(r
 async def test_existing_model_contract_preserves_and_clears_key_by_base_url(route_client):
     response = await route_client.get("/api/settings")
     assert response.status_code == 200
-    assert response.json() == {"base_url": "https://api.openai.com/v1", "model": "", "api_key_configured": False}
+    assert response.json() == {
+        "base_url": "https://api.openai.com/v1", "model": "", "api_key_configured": False,
+        "executor_base_url": "", "executor_model": "", "executor_api_key_configured": False,
+    }
     response = await route_client.put("/api/settings/model", json={
         "base_url": "https://models.example.invalid/v1/", "model": " model-a ", "api_key": "model-secret-marker",
     })
     assert response.status_code == 200
-    assert response.json() == {"base_url": "https://models.example.invalid/v1", "model": "model-a", "api_key_configured": True}
+    assert response.json() == {
+        "base_url": "https://models.example.invalid/v1", "model": "model-a", "api_key_configured": True,
+        "executor_base_url": "", "executor_model": "", "executor_api_key_configured": False,
+    }
     assert "model-secret-marker" not in response.text
     response = await route_client.put("/api/settings/model", json={
         "base_url": "https://models.example.invalid/v1", "model": "model-b",
     })
-    assert response.json() == {"base_url": "https://models.example.invalid/v1", "model": "model-b", "api_key_configured": True}
+    assert response.json() == {
+        "base_url": "https://models.example.invalid/v1", "model": "model-b", "api_key_configured": True,
+        "executor_base_url": "", "executor_model": "", "executor_api_key_configured": False,
+    }
     response = await route_client.put("/api/settings/model", json={
         "base_url": "https://other.example.invalid/v1", "model": "model-c",
     })
-    assert response.json() == {"base_url": "https://other.example.invalid/v1", "model": "model-c", "api_key_configured": False}
+    assert response.json() == {
+        "base_url": "https://other.example.invalid/v1", "model": "model-c", "api_key_configured": False,
+        "executor_base_url": "", "executor_model": "", "executor_api_key_configured": False,
+    }
     assert (await route_client.get("/api/settings")).json() == response.json()
 
 

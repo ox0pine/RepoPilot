@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from urllib.parse import urlsplit
 from typing import Literal
+from urllib.parse import urlsplit
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
-
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 
 def normalize_base_url(value: str) -> str:
@@ -33,33 +32,53 @@ def resolve_api_key(
 class ModelSettings(BaseModel):
     base_url: str = "https://api.openai.com/v1"
     model: str = ""
+    executor_base_url: str = ""
+    executor_model: str = ""
 
     @field_validator("base_url")
     @classmethod
     def validate_base_url(cls, value: str) -> str:
         return normalize_base_url(value)
 
-    @field_validator("model")
+    @field_validator("executor_base_url")
+    @classmethod
+    def validate_executor_base_url(cls, value: str) -> str:
+        return normalize_base_url(value) if value.strip() else ""
+
+    @field_validator("model", "executor_model")
     @classmethod
     def normalize_model(cls, value: str) -> str:
         return value.strip()
+
+    @model_validator(mode="after")
+    def validate_executor_settings(self) -> ModelSettings:
+        if bool(self.executor_base_url) != bool(self.executor_model):
+            raise ValueError("executor_base_url and executor_model must be set together")
+        return self
 
 
 class PublicModelSettings(BaseModel):
     base_url: str
     model: str
     api_key_configured: bool
+    executor_base_url: str
+    executor_model: str
+    executor_api_key_configured: bool
 
 
 class ModelSettingsUpdate(BaseModel):
     base_url: str = Field(min_length=1)
     api_key: str | None = None
     model: str = ""
+    executor_base_url: str = ""
+    executor_model: str = ""
+    executor_api_key: str | None = None
 
 
 class ModelRefreshRequest(BaseModel):
     base_url: str = Field(min_length=1)
     api_key: str | None = None
+    role: Literal["planner", "executor"] = "planner"
 
 
 class PublicGitHubSettings(BaseModel):
@@ -95,10 +114,10 @@ def normalize_ssh_public_key(value: str) -> str:
         return ''
     try:
         if len(value.splitlines()) != 1:
-            raise ValueError
+            raise TypeError
         key = serialization.load_ssh_public_key(value.encode('utf-8'))
         if not isinstance(key, ed25519.Ed25519PublicKey):
-            raise ValueError
+            raise TypeError
         return key.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
     except (ValueError, TypeError, UnsupportedAlgorithm):
         raise InvalidGitHubSettingsError('Invalid SSH public key') from None
@@ -107,12 +126,12 @@ def normalize_ssh_public_key(value: str) -> str:
 def _load_ssh_private_key(private_key: str):
     try:
         key = serialization.load_ssh_private_key(private_key.encode('utf-8'), password=None)
-        if not isinstance(key, ed25519.Ed25519PrivateKey):
-            raise ValueError
     except TypeError:
         raise InvalidGitHubSettingsError('Passphrase-protected SSH private keys are not supported') from None
     except (ValueError, UnsupportedAlgorithm):
         raise InvalidGitHubSettingsError('Invalid or unsupported SSH private key') from None
+    if not isinstance(key, ed25519.Ed25519PrivateKey):
+        raise InvalidGitHubSettingsError('Invalid or unsupported SSH private key')
     return key
 
 
