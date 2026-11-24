@@ -1,16 +1,21 @@
 from __future__ import annotations
 
-import asyncio
 import json
 
 import httpx
 from pydantic import ValidationError
 
 from repopilot.domain.tasks import GoalContent, SourceSnapshot, TaskError
+from repopilot.integration.model_stream import (
+    CONNECT_TIMEOUT_SECONDS,
+    MAX_RESPONSE_BYTES,
+    READ_TIMEOUT_SECONDS,
+    ResponseTooLarge,
+    read_chat_stream,
+    strict_json,
+)
 from repopilot.persistence.settings import StoredModelSettings
 
-
-MAX_RESPONSE_BYTES = 256 * 1024
 INVALID_RESPONSE = "模型返回的目标格式无效，请重试生成"
 SYSTEM_PROMPT = """你负责根据 GitHub Issue 编写待人工确认的中文目标草案。
 只输出一个 JSON 对象，且恰好包含以下字段：
@@ -26,23 +31,6 @@ acceptance_criteria（非空字符串数组）、plan（非空字符串数组）
 静态分析不等于已复现问题或验证计划；不得声称已修改代码、运行测试或解决问题。
 建议计划仅供审阅，未知前置条件写入 open_questions。不要调用工具或输出 JSON 以外的解释。
 """
-
-
-def _reject_constant(value: str) -> None:
-    raise ValueError("Non-JSON constant")
-
-
-def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate JSON key")
-        result[key] = value
-    return result
-
-
-def _json(value: str | bytes) -> object:
-    return json.loads(value, parse_constant=_reject_constant, object_pairs_hook=_unique_object)
 
 
 class GoalClient:
@@ -67,47 +55,35 @@ class GoalClient:
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
             ],
-            "stream": False,
+            "stream": True,
         }
         try:
-            async with asyncio.timeout(60):
-                async with httpx.AsyncClient(
-                    transport=self.transport, timeout=httpx.Timeout(60, connect=10),
+            async with (
+                httpx.AsyncClient(
+                    transport=self.transport,
+                    timeout=httpx.Timeout(READ_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
                     follow_redirects=False, trust_env=False,
-                ) as client:
-                    async with client.stream(
-                        "POST", f"{settings.base_url.rstrip('/')}/chat/completions",
-                        headers=headers, json=payload,
-                    ) as response:
-                        if response.status_code in (401, 403):
-                            raise TaskError(502, "模型服务拒绝访问，请检查设置中的端点和 API Key")
-                        if response.status_code == 429:
-                            raise TaskError(502, "模型服务请求过于频繁，请稍后手动重试")
-                        if not 200 <= response.status_code < 300:
-                            raise TaskError(502, "模型服务暂时不可用，请稍后重试")
-                        chunks: list[bytes] = []
-                        size = 0
-                        async for chunk in response.aiter_bytes():
-                            size += len(chunk)
-                            if size > MAX_RESPONSE_BYTES:
-                                raise TaskError(502, "模型响应过长，请重试生成")
-                            chunks.append(chunk)
-                        envelope = _json(b"".join(chunks))
-                if not isinstance(envelope, dict):
-                    raise ValueError("Invalid envelope")
-                choices = envelope.get("choices")
-                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                    raise ValueError("Invalid choices")
-                message = choices[0].get("message")
-                if not isinstance(message, dict) or message.get("tool_calls") is not None or message.get("function_call") is not None:
-                    raise ValueError("Invalid message")
-                content = message.get("content")
-                if not isinstance(content, str) or not content.strip():
-                    raise ValueError("Empty content")
-                return GoalContent.model_validate(_json(content), strict=True)
+                ) as client,
+                client.stream(
+                    "POST", f"{settings.base_url.rstrip('/')}/chat/completions",
+                    headers=headers, json=payload,
+                ) as response,
+            ):
+                if response.status_code in (401, 403):
+                    raise TaskError(502, "模型服务拒绝访问，请检查设置中的端点和 API Key")
+                if response.status_code == 429:
+                    raise TaskError(502, "模型服务请求过于频繁，请稍后手动重试")
+                if not 200 <= response.status_code < 300:
+                    raise TaskError(502, "模型服务暂时不可用，请稍后重试")
+                result = await read_chat_stream(response, max_bytes=MAX_RESPONSE_BYTES)
+            if result.tool_calls:
+                raise ValueError("Goal generation cannot call tools")
+            return GoalContent.model_validate(strict_json(result.content), strict=True)
+        except ResponseTooLarge:
+            raise TaskError(502, "模型响应过长，请重试生成") from None
         except (TimeoutError, httpx.TimeoutException):
             raise TaskError(504, "目标生成超时，请重试生成") from None
         except httpx.HTTPError:
             raise TaskError(502, "无法连接模型服务，请检查设置后重试") from None
-        except (ValueError, UnicodeError, ValidationError):
+        except (ValueError, TypeError, UnicodeError, RecursionError, OverflowError, ValidationError):
             raise TaskError(502, INVALID_RESPONSE) from None

@@ -16,7 +16,9 @@ RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && mkdir -p /opt/lsp/bin \
     && ln -s /opt/lsp/python/bin/ruff /opt/lsp/bin/ruff \
     && groupadd --gid 1000 runner \
-    && useradd --uid 1000 --gid 1000 --create-home runner
+    && useradd --uid 1000 --gid 1000 --create-home runner \
+    && mkdir -p /home/runner/.cache/uv /home/runner/.npm \
+    && chown -R 1000:1000 /home/runner/.cache /home/runner/.npm
 ENV HOME=/home/runner PYTHONDONTWRITEBYTECODE=1 UV_PYTHON_INSTALL_DIR=/home/runner/.local/share/uv/python UV_CACHE_DIR=/home/runner/.cache/uv
 USER 1000:1000
 WORKDIR /workspace

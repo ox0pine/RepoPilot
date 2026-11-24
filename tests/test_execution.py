@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import io
 import json
 import os
 import shutil
 from collections import deque
+from typing import ClassVar
 from uuid import uuid4
 
 import httpx
@@ -22,7 +25,7 @@ from repopilot.execution.engine import ExecutionEngine
 from repopilot.execution.git import GitHubGitCredentials
 from repopilot.execution.model import ModelClient, ModelError
 from repopilot.execution.tools import ToolDispatcher, validate_batch
-from repopilot.execution.workspace import CommandResult, ToolError, WorkspaceError
+from repopilot.execution.workspace import CommandResult, ToolError, Workspace, WorkspaceError
 from repopilot.persistence.settings import StoredModelSettings
 
 MODEL_TOKEN = 'execution-provider-secret-not-for-model-input'
@@ -47,12 +50,17 @@ def call(call_id='call-1', name='shell', arguments=None):
 
 
 def reply(*calls, content=None, finish=None, **message_fields):
-    message = {'role': 'assistant', 'content': content, **message_fields}
+    delta = {'role': 'assistant', 'content': content, **message_fields}
     if calls:
-        message['tool_calls'] = list(calls)
-    return httpx.Response(200, json={'choices': [{
-        'message': message, 'finish_reason': finish or ('tool_calls' if calls else 'stop'),
-    }]})
+        delta['tool_calls'] = [{'index': index, **call} for index, call in enumerate(calls)]
+    frames = [
+        {'choices': [{'index': 0, 'delta': delta,
+                      'finish_reason': finish or ('tool_calls' if calls else 'stop')}]},
+    ]
+    body = b''.join(
+        b'data: ' + json.dumps(frame, ensure_ascii=False).encode() + b'\n\n' for frame in frames
+    ) + b'data: [DONE]\n\n'
+    return httpx.Response(200, headers={'Content-Type': 'text/event-stream'}, content=body)
 
 
 class Provider:
@@ -75,9 +83,39 @@ class Provider:
         return httpx.MockTransport(self.respond)
 
 
+class FakeHelperStdin:
+    def __init__(self):
+        self.requests = []
+        self.closed = False
+
+    def write(self, data):
+        self.requests.append(data)
+
+    async def drain(self):
+        return None
+
+    def close(self):
+        self.closed = True
+
+
+class FakeHelperProcess:
+    def __init__(self, responses=(), *, returncode=None):
+        self.stdin = FakeHelperStdin()
+        self.stdout = asyncio.StreamReader(limit=workspace_module.MAX_HELPER_RESPONSE + 1)
+        for response in responses:
+            self.stdout.feed_data(response)
+        self.stdout.feed_eof()
+        self.returncode = returncode
+        self.pid = 999999
+
+    async def wait(self):
+        self.returncode = 0
+        return 0
+
+
 class WorkspaceFixture:
     """Controllable check outcomes; mutation attempts remain observable on failure paths."""
-    instances = []
+    instances: ClassVar[list] = []
     check_codes = (1, 0)
     capture_error = None
     setup_code = 0
@@ -128,7 +166,7 @@ class WorkspaceFixture:
 @pytest.fixture
 def workspace_fixture(monkeypatch):
     class IsolatedWorkspace(WorkspaceFixture):
-        instances = []
+        instances: ClassVar[list] = []
     monkeypatch.setattr(engine_module, 'Workspace', IsolatedWorkspace)
     return IsolatedWorkspace
 
@@ -153,11 +191,11 @@ DISCARD_SINK = RecordingSink()
 
 async def run_engine(provider, sink=None, **overrides):
     sink = sink or RecordingSink()
-    parameters = dict(
-        run_id=uuid4(), source=make_source(), goal=GOAL, model=settings(),
-        github_credentials=GitHubGitCredentials(api_token=GITHUB_TOKEN, private_key=''),
-        git_auth_strategy='https_token', image='repopilot-dev:local', sink=sink,
-    )
+    parameters = {
+        'run_id': uuid4(), 'source': make_source(), 'goal': GOAL, 'model': settings(),
+        'github_credentials': GitHubGitCredentials(api_token=GITHUB_TOKEN, private_key=''),
+        'git_auth_strategy': 'https_token', 'image': 'repopilot-dev:local', 'sink': sink,
+    }
     parameters.update(overrides)
     result = await ExecutionEngine(model_transport=provider.transport).run(**parameters)
     return result, sink.events
@@ -169,7 +207,7 @@ async def run_engine(provider, sink=None, **overrides):
     reply(call(), call()),
     reply(call(), call('second', arguments={'command': 'mutate', 'extra': True})),
     reply(call(), {'id': '', 'type': 'function', 'function': {'name': 'shell', 'arguments': '{"command":"mutate"}'}}),
-    httpx.Response(200, content=b'{"choices":[{"message":{"tool_calls":['),
+    httpx.Response(200, content=b'data: {"choices":[{"delta":{"tool_calls":['),
     reply(call(), {'id': 'duplicate-json', 'type': 'function', 'function': {
         'name': 'shell', 'arguments': '{"command":"safe","command":"unsafe"}',
     }}),
@@ -197,6 +235,10 @@ async def test_reused_call_id_rejects_entire_later_batch(workspace_fixture):
     ('read_file', {'path': 'calc.py', 'unexpected': 1}),
     ('search', {'query': 123}),
     ('search', {'query': 'needle', 'regex': True}),
+    ('list_files', {'path': '.', 'glob': '../outside'}),
+    ('list_files', {'path': '.', 'glob': '/absolute'}),
+    ('delete_file', {'path': '.', 'expected_sha256': 'a' * 64}),
+    ('delete_file', {'path': 'calc.py', 'expected_sha256': 'invalid'}),
     ('edit_file', {'path': 'calc.py', 'expected_sha256': 'a' * 64, 'old_text': '', 'new_text': 'new'}),
     ('edit_file', {'path': 'calc.py', 'expected_sha256': 'invalid', 'old_text': 'old', 'new_text': 'new'}),
     ('write_file', {'path': 'calc.py', 'content': 42}),
@@ -337,7 +379,7 @@ async def test_report_and_event_envelopes_respect_utf8_storage_limits(workspace_
     assert result.status == 'completed'
     assert len(result.report.encode()) <= 128
     assert '截断' in result.report
-    assistant = [payload for kind, payload in events if kind == 'assistant'][0]
+    assistant = next(payload for kind, payload in events if kind == 'assistant')
     assert assistant['truncated'] is True
     assert len(json.dumps(assistant, ensure_ascii=False, separators=(',', ':')).encode()) <= 32 * 1024
 
@@ -539,6 +581,255 @@ async def test_search_is_literal_and_bounded_not_regex(tmp_path, monkeypatch):
     assert result['truncated'] is True
     assert all(match['content'] == 'a.b' for match in result['matches'])
     assert all(match['line'] != 2 for match in result['matches'])
+
+
+async def test_search_explicitly_skips_ignored_directories_without_using_gitignore(tmp_path, monkeypatch):
+    monkeypatch.setattr(container_helper, 'ROOT', tmp_path)
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src/visible.py').write_text('needle\n')
+    (tmp_path / 'ignored.txt').write_text('needle\n')
+    (tmp_path / '.gitignore').write_text('ignored.txt\n')
+    for name in ('node_modules/dependency.js', 'src/vendor/ignored.py', '.git/config'):
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('needle\n')
+    result = container_helper.execute('search', {'query': 'needle', 'path': '.'})
+    assert {match['path'] for match in result['matches']} == {'ignored.txt', 'src/visible.py'}
+    assert container_helper.execute('search', {'query': 'needle', 'path': 'node_modules'}) == {
+        'matches': [], 'truncated': False,
+    }
+    assert container_helper.execute('search', {'query': 'absent', 'path': '.'}) == {
+        'matches': [], 'truncated': False,
+    }
+
+
+async def test_search_skips_non_utf8_and_bounds_long_lines(tmp_path, monkeypatch):
+    monkeypatch.setattr(container_helper, 'ROOT', tmp_path)
+    (tmp_path / 'binary.dat').write_bytes(b'needle\x00hidden\n')
+    (tmp_path / 'invalid.txt').write_bytes(b'needle\xffhidden\n')
+    (tmp_path / 'long.txt').write_text('needle' + 'x' * 20000 + '\n')
+    result = container_helper.execute('search', {'query': 'needle', 'path': '.'})
+    assert [match['path'] for match in result['matches']] == ['long.txt']
+    assert len(json.dumps(result, ensure_ascii=False).encode()) <= 16 * 1024
+
+
+async def test_search_reports_ripgrep_execution_errors(tmp_path, monkeypatch):
+    monkeypatch.setattr(container_helper, 'ROOT', tmp_path)
+    executable = tmp_path / 'bin/rg'
+    executable.parent.mkdir()
+    executable.write_text('#!/bin/sh\necho "rg exploded" >&2\nexit 2\n')
+    executable.chmod(0o755)
+    monkeypatch.setenv('PATH', str(executable.parent))
+    with pytest.raises(ValueError, match='Search failed: rg exploded'):
+        container_helper.execute('search', {'query': 'needle', 'path': '.'})
+
+
+async def test_list_files_supports_bounded_safe_globs_and_skips_ignored(tmp_path, monkeypatch):
+    root = tmp_path / 'workspace'
+    root.mkdir()
+    monkeypatch.setattr(container_helper, 'ROOT', root)
+    for name in ('root.py', 'src/a.py', 'src/nested/b.py', 'src/skip.txt',
+                 'node_modules/dependency.py', 'src/vendor/ignored.py'):
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('source\n')
+    outside = tmp_path / 'outside.py'
+    outside.write_text('secret\n')
+    (root / 'link.py').symlink_to(outside)
+    result = container_helper.execute('list_files', {'path': '.', 'glob': '**/*.py'})
+    assert set(result['files']) == {'root.py', 'src/a.py', 'src/nested/b.py'}
+    assert result['truncated'] is False
+    assert container_helper.execute('list_files', {'path': 'src', 'glob': '*.py'}) == {
+        'files': ['src/a.py'], 'truncated': False,
+    }
+    many = root / 'many'
+    many.mkdir()
+    for index in range(205):
+        (many / f'{index:03}.txt').write_text('x')
+    bounded = container_helper.execute('list_files', {'path': 'many', 'glob': '**/*'})
+    assert len(bounded['files']) == 200
+    assert bounded['truncated'] is True
+
+
+async def test_delete_file_requires_current_hash_and_rejects_directories_and_links(tmp_path, monkeypatch):
+    root = tmp_path / 'workspace'
+    root.mkdir()
+    monkeypatch.setattr(container_helper, 'ROOT', root)
+    target = root / 'source.txt'
+    target.write_text('source\n')
+    with pytest.raises(ValueError, match='before deleting'):
+        container_helper.execute('delete_file', {'path': 'source.txt', 'expected_sha256': '0' * 64})
+    assert target.read_text() == 'source\n'
+    with pytest.raises(ValueError, match='regular file'):
+        container_helper.execute('delete_file', {'path': '.', 'expected_sha256': '0' * 64})
+    outside = tmp_path / 'outside.txt'
+    outside.write_text('outside\n')
+    (root / 'link').symlink_to(outside)
+    with pytest.raises(ValueError):
+        container_helper.execute('delete_file', {'path': 'link', 'expected_sha256': '0' * 64})
+    assert outside.read_text() == 'outside\n'
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    assert container_helper.execute('delete_file', {'path': 'source.txt', 'expected_sha256': digest}) == {
+        'deleted': True,
+    }
+    assert not target.exists()
+
+
+async def test_list_and_delete_dispatch_without_closing_lsp(monkeypatch):
+    workspace = Workspace(uuid4())
+    workspace.prepared = True
+    actions = []
+    async def helper(name, arguments, **kwargs):
+        actions.append((name, arguments))
+        return {'files': [], 'truncated': False} if name == 'list_files' else {'deleted': True}
+    async def forbidden_close():
+        raise AssertionError('Ordinary file tools must not close LSP')
+    monkeypatch.setattr(workspace, '_helper', helper)
+    monkeypatch.setattr(workspace, '_close_lsp', forbidden_close)
+    dispatcher = ToolDispatcher(workspace)
+    calls = [
+        ('list', 'list_files', {'path': '.', 'glob': '**/*.py'}),
+        ('delete', 'delete_file', {'path': 'old.py', 'expected_sha256': 'a' * 64}),
+    ]
+    for call_id, name, arguments in calls:
+        validated = validate_batch([call(call_id, name, arguments)], set())[0]
+        assert (await dispatcher.execute(validated))['ok'] is True
+        await workspace.helper_action(name, validated.arguments)
+    assert [name for name, _ in actions] == [
+        'list_files', 'list_files', 'delete_file', 'delete_file',
+    ]
+
+
+async def test_container_helper_serve_processes_sequential_json_lines(tmp_path, monkeypatch):
+    monkeypatch.setattr(container_helper, 'ROOT', tmp_path)
+    requests = [
+        {'name': 'write_file', 'arguments': {'path': 'served.txt', 'content': 'persistent\n'}},
+        {'name': 'read_file', 'arguments': {'path': 'served.txt'}},
+    ]
+    encoded = b''.join(json.dumps(request).encode() + b'\n' for request in requests)
+    stdin = io.TextIOWrapper(io.BytesIO(encoded), encoding='utf-8')
+    stdout = io.StringIO()
+    monkeypatch.setattr(container_helper.sys, 'stdin', stdin)
+    monkeypatch.setattr(container_helper.sys, 'stdout', stdout)
+    monkeypatch.setattr(container_helper.sys, 'argv', ['container_helper.py', 'serve'])
+    container_helper.main()
+    responses = [json.loads(line) for line in stdout.getvalue().splitlines()]
+    assert len(responses) == 2
+    assert all(response['ok'] for response in responses)
+    assert responses[1]['result']['content'] == 'persistent\n'
+
+
+async def test_workspace_reuses_one_persistent_helper_for_serialized_requests(monkeypatch):
+    workspace = Workspace(uuid4())
+    workspace.prepared = True
+    process = FakeHelperProcess([
+        b'{"ok":true,"result":{"value":"first"}}\n',
+        b'{"ok":true,"result":{"value":"second"}}\n',
+    ])
+    starts = []
+    async def start():
+        starts.append(1)
+        return process
+    monkeypatch.setattr(workspace, '_start_helper', start)
+    first, second = await asyncio.gather(
+        workspace._helper('read_file', {'path': 'one.txt'}),
+        workspace._helper('read_file', {'path': 'two.txt'}),
+    )
+    assert (first['value'], second['value']) == ('first', 'second')
+    assert len(starts) == 1
+    requests = [json.loads(request) for request in process.stdin.requests]
+    assert [request['arguments']['path'] for request in requests] == ['one.txt', 'two.txt']
+
+
+@pytest.mark.parametrize('mode', ['malformed', 'eof', 'exited'])
+async def test_bad_helper_response_never_replays_request(monkeypatch, mode):
+    workspace = Workspace(uuid4())
+    workspace.prepared = True
+    valid = b'{"ok":true,"result":{"replayed":true}}\n'
+    process = FakeHelperProcess(
+        [] if mode == 'eof' else ([valid] if mode == 'exited' else [b'{broken\n', valid]),
+        returncode=1 if mode == 'exited' else None,
+    )
+    starts, cleanups = [], []
+    async def start():
+        starts.append(1)
+        return process
+    async def cleanup():
+        cleanups.append(1)
+        workspace.prepared = False
+    monkeypatch.setattr(workspace, '_start_helper', start)
+    monkeypatch.setattr(workspace, 'cleanup', cleanup)
+    with pytest.raises(WorkspaceError):
+        await workspace._helper('edit_file', {'path': 'source.txt', 'content': 'not replayed'})
+    assert len(starts) == 1
+    assert len(cleanups) == 1
+    assert len(process.stdin.requests) == (0 if mode == 'exited' else 1)
+
+
+async def test_cleanup_closes_kills_and_confirms_host_helper_group(monkeypatch):
+    workspace = Workspace(uuid4())
+    workspace.prepared = True
+    process = await asyncio.create_subprocess_exec(
+        'python3', '-c', 'import time; time.sleep(60)',
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
+    )
+    workspace._helper_process = process
+    monkeypatch.setattr(workspace_module, 'HELPER_SHUTDOWN_TIMEOUT', .05)
+    async def docker(*args, **kwargs):
+        assert args[:2] == ('container', 'ls')
+        return 0, b'', b''
+    monkeypatch.setattr(workspace, '_docker', docker)
+    try:
+        async with asyncio.timeout(2):
+            await workspace.cleanup()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    assert process.stdin.is_closing()
+    assert process.returncode is not None
+    assert workspace._helper_process is None
+    assert workspace.prepared is False
+    with pytest.raises(ProcessLookupError):
+        os.killpg(process.pid, 0)
+
+
+async def test_prepare_uses_repository_scoped_named_cache_volumes(monkeypatch):
+    async def clone(repository_url, commit, destination, credentials, *, strategy):
+        destination.mkdir()
+        (destination / 'source.txt').write_text('source\n')
+    monkeypatch.setattr(workspace_module, 'clone_fixed_commit', clone)
+    urls = ['https://github.com/example/one', 'https://github.com/example/two']
+    mounted = {}
+    for url in urls:
+        workspace = Workspace(uuid4())
+        calls = []
+        async def docker(*args, _calls=calls, **kwargs):
+            _calls.append(args)
+            if args[:2] == ('image', 'inspect'):
+                return 0, json.dumps({'Id': 'sha256:' + 'a' * 64, 'Config': {}}).encode(), b''
+            return 0, b'', b''
+        monkeypatch.setattr(workspace, '_docker', docker)
+        try:
+            await workspace.prepare(
+                source=make_source(repository_url=url),
+                github_credentials=GitHubGitCredentials(api_token=GITHUB_TOKEN, private_key=''),
+                git_auth_strategy='https_token', image='repopilot-dev:local',
+            )
+            create = next(call for call in calls if call[0] == 'create')
+            mounts = [create[index + 1] for index, value in enumerate(create) if value == '--mount']
+            digest = hashlib.sha256(url.encode()).hexdigest()
+            assert set(mounts) == {
+                f'type=volume,source=repopilot-uv-{digest},target=/home/runner/.cache/uv',
+                f'type=volume,source=repopilot-npm-{digest},target=/home/runner/.npm',
+            }
+            assert all(',source=/' not in mount for mount in mounts)
+            assert '--network=none' in create
+            mounted[url] = mounts
+        finally:
+            await workspace.cleanup()
+    assert mounted[urls[0]] != mounted[urls[1]]
 
 
 async def test_existing_file_write_and_ambiguous_edit_do_not_destroy_source(tmp_path, monkeypatch):

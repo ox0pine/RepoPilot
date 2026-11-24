@@ -9,5 +9,6 @@ channels:
 dependencies:
   - python=3.12.14
   - pip=26.2.1
+  - ripgrep
   - pip:
       - --editable .[dev]

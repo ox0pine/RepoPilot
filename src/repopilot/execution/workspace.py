@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import gzip
+import hashlib
 import io
 import json
+import os
 import shutil
+import signal
 import tarfile
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from uuid import UUID
@@ -26,6 +31,25 @@ from repopilot.repo_policy import IGNORED_DIRECTORIES
 MAX_EXPANDED = 200 * 1024 * 1024
 MAX_MEMBERS = 20_000
 MAX_PATCH = 8 * 1024 * 1024
+MAX_HELPER_REQUEST = 128 * 1024 * 1024
+MAX_HELPER_RESPONSE = 8 * 1024 * 1024
+HELPER_SHUTDOWN_TIMEOUT = 2
+
+
+def _container_program() -> str:
+    """Bundle only controller-owned code for Python's isolated container command."""
+    helper = ast.parse(Path(__file__).with_name('container_helper.py').read_text())
+    environment = ast.parse(Path(__file__).with_name('environment.py').read_text())
+    entrypoint = helper.body.pop()
+    if not isinstance(entrypoint, ast.If):
+        raise TypeError('Trusted container helper entry point is missing')
+    environment.body = [
+        node for node in environment.body
+        if not (isinstance(node, ast.ImportFrom) and node.module == '__future__')
+    ]
+    helper.body.extend(environment.body)
+    helper.body.append(entrypoint)
+    return ast.unparse(helper)
 
 
 class WorkspaceError(Exception):
@@ -211,6 +235,9 @@ class Workspace:
         self.baseline: Path | None = None
         self.final: Path | None = None
         self._lock = asyncio.Lock()
+        self._helper_lock = asyncio.Lock()
+        self._helper_process: asyncio.subprocess.Process | None = None
+        self._helper_started = False
         self._lsp_manager = None
         self._environment: dict = {'projects': [], 'ready': True}
 
@@ -245,14 +272,17 @@ class Workspace:
                 )
             except GitOperationError:
                 raise WorkspaceError('无法通过已保存的 GitHub 凭据克隆固定版本源码', blocked=True) from None
+            cache_digest = hashlib.sha256(source.repository_url.encode('utf-8')).hexdigest()
             rc, _, _ = await self._docker('create', '--name', self.container_name, '--pull=never',
                 '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--cpus=2',
                 '--memory=4g', '--pids-limit=512', '--network=none', '--user=1000:1000',
                 '--workdir=/workspace', '--env=HOME=/home/runner',
                 '--tmpfs=/workspace:rw,exec,nosuid,nodev,size=3g,uid=1000,gid=1000,mode=0755',
                 '--tmpfs=/home/runner:rw,exec,nosuid,nodev,size=768m,uid=1000,gid=1000,mode=0700',
-                '--tmpfs=/tmp:rw,nosuid,nodev,size=256m,mode=1777', '--entrypoint=python3', image_id,
-                '-I', '-S', '-c', 'import time; time.sleep(2147483647)')
+                '--tmpfs=/tmp:rw,nosuid,nodev,size=256m,mode=1777',
+                '--mount', f'type=volume,source=repopilot-uv-{cache_digest},target=/home/runner/.cache/uv',
+                '--mount', f'type=volume,source=repopilot-npm-{cache_digest},target=/home/runner/.npm',
+                '--entrypoint=python3', image_id, '-I', '-S', '-c', 'import time; time.sleep(2147483647)')
             if rc:
                 raise WorkspaceError('无法创建隔离执行容器', blocked=True)
             rc, _, _ = await self._docker('start', self.container_name)
@@ -269,7 +299,7 @@ class Workspace:
                             bundle.addfile(info, stream)
                     else:
                         bundle.addfile(info)
-            program = Path(__file__).with_name('container_helper.py').read_text()
+            program = _container_program()
             rc, _, _ = await self._docker('exec', '-i', '--user=1000:1000', '--workdir=/workspace',
                 self.container_name, 'python3', '-I', '-S', '-c', program, 'import',
                 data=buffer.getvalue(), timeout=90)
@@ -281,36 +311,126 @@ class Workspace:
             await asyncio.shield(self.cleanup())
             raise
 
+    async def _start_helper(self) -> asyncio.subprocess.Process:
+        program = _container_program()
+        try:
+            return await asyncio.create_subprocess_exec(
+                'docker', 'exec', '-i', '--user=1000:1000', '--workdir=/workspace',
+                self.container_name, 'python3', '-I', '-S', '-c', program, 'serve',
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
+                limit=MAX_HELPER_RESPONSE + 1,
+            )
+        except OSError:
+            raise WorkspaceError('执行环境缺少所需命令') from None
+
+    async def _ensure_helper(self) -> asyncio.subprocess.Process:
+        if self._helper_process is not None:
+            if self._helper_process.returncode is not None:
+                raise WorkspaceError('容器工具进程已退出')
+            return self._helper_process
+        if self._helper_started:
+            raise WorkspaceError('容器工具进程不可重新启动')
+        self._helper_started = True
+        self._helper_process = await self._start_helper()
+        return self._helper_process
+
+    async def _stop_helper(self) -> None:
+        process, self._helper_process = self._helper_process, None
+        if process is None:
+            return
+        if process.stdin is not None:
+            process.stdin.close()
+        try:
+            async with asyncio.timeout(HELPER_SHUTDOWN_TIMEOUT):
+                await process.wait()
+        except TimeoutError:
+            pass
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            raise WorkspaceError('无法终止容器工具宿主进程组') from None
+        try:
+            async with asyncio.timeout(HELPER_SHUTDOWN_TIMEOUT):
+                await process.wait()
+        except TimeoutError:
+            raise WorkspaceError('无法确认容器工具宿主进程退出') from None
+        if process.returncode is None:
+            raise WorkspaceError('无法确认容器工具宿主进程退出')
+        deadline = time.monotonic() + HELPER_SHUTDOWN_TIMEOUT
+        while True:
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                raise WorkspaceError('无法确认容器工具宿主进程组清理') from None
+            if time.monotonic() >= deadline:
+                raise WorkspaceError('无法确认容器工具宿主进程组清理')
+            await asyncio.sleep(.02)
+
     async def _helper(self, name: str, arguments: dict, *, timeout: float = 60) -> dict:
         if not self.prepared or self._frozen:
             raise WorkspaceError('Workspace is not available for tools')
-        program = Path(__file__).with_name('container_helper.py').read_text()
         try:
-            rc, out, _ = await self._docker('exec', '-i', '--user=1000:1000', '--workdir=/workspace',
-                self.container_name, 'python3', '-I', '-S', '-c', program,
-                data=json.dumps({'name': name, 'arguments': arguments}, ensure_ascii=False).encode(), timeout=timeout + 10,
-                limit=8 * 1024 * 1024)
-            if rc:
-                raise WorkspaceError('容器工具执行失败')
-            response = json.loads(out)
-            if not response.get('ok'):
-                if response.get('fatal'):
-                    raise WorkspaceError('无法确认容器进程清理或工具安全状态')
-                raise ToolError(response.get('error', '工具执行失败'))
-            return response['result']
+            async with self._helper_lock:
+                if not self.prepared or self._frozen:
+                    raise WorkspaceError('Workspace is not available for tools')
+                async with asyncio.timeout(timeout + 10):
+                    payload = json.dumps({'name': name, 'arguments': arguments}, ensure_ascii=False).encode() + b'\n'
+                    if len(payload) > MAX_HELPER_REQUEST:
+                        raise ToolError('容器工具请求超过安全上限')
+                    process = await self._ensure_helper()
+                    if process.returncode is not None:
+                        raise WorkspaceError('容器工具进程已退出')
+                    if process.stdin is None or process.stdout is None:
+                        raise WorkspaceError('容器工具进程通道不可用')
+                    try:
+                        process.stdin.write(payload)
+                        await process.stdin.drain()
+                        line = await process.stdout.readline()
+                    except (BrokenPipeError, ConnectionResetError, asyncio.LimitOverrunError, ValueError):
+                        raise WorkspaceError('容器工具进程响应无效或已退出') from None
+                    if not line:
+                        raise WorkspaceError('容器工具进程已退出，未返回工具结果')
+                    if len(line) > MAX_HELPER_RESPONSE:
+                        raise WorkspaceError('容器工具响应超过安全上限')
+                    if not line.endswith(b'\n'):
+                        raise WorkspaceError('容器工具响应不完整')
+                    try:
+                        response = json.loads(line)
+                    except (ValueError, UnicodeError):
+                        raise WorkspaceError('容器工具返回损坏的响应') from None
+                    if not isinstance(response, dict):
+                        raise WorkspaceError('容器工具响应格式无效')
+                    if response.get('ok') is True:
+                        if set(response) != {'ok', 'result'} or not isinstance(response['result'], dict):
+                            raise WorkspaceError('容器工具响应格式无效')
+                        return response['result']
+                    if response.get('ok') is False and set(response) == {'ok', 'fatal', 'error'} and response['fatal'] is True:
+                        raise WorkspaceError('无法确认容器进程清理或工具安全状态')
+                    if response.get('ok') is False and set(response) == {'ok', 'error'} and isinstance(response['error'], str):
+                        raise ToolError(response['error'])
+                    raise WorkspaceError('容器工具响应格式无效')
         except ToolError:
             raise
+        except TimeoutError:
+            await asyncio.shield(self.cleanup())
+            raise WorkspaceError('容器工具响应超时，执行容器已停止') from None
         except BaseException:
             await asyncio.shield(self.cleanup())
             raise
 
     async def _close_lsp(self) -> None:
         if self._lsp_manager is not None:
+            from repopilot.execution.lsp.protocol import ProtocolError
             manager, self._lsp_manager = self._lsp_manager, None
             try:
                 async with asyncio.timeout(15):
                     await manager.close()
-            except Exception:
+            except (ProtocolError, OSError, RuntimeError, ValueError, TypeError, AttributeError):
                 await asyncio.shield(self.cleanup())
                 raise WorkspaceError('Language-server shutdown could not be confirmed; execution container was stopped') from None
             except BaseException:
@@ -321,11 +441,12 @@ class Workspace:
         return json.loads(json.dumps(self._environment))
 
     async def helper_action(self, name: str, arguments: dict) -> dict:
-        if name not in {'lsp_read', 'lsp_snapshot', 'lsp_apply'}:
+        if name not in {'lsp_read', 'lsp_snapshot', 'lsp_apply', 'list_files', 'delete_file'}:
             raise ToolError('Unknown trusted helper action')
         return await self._helper(name, arguments)
 
     async def lsp_tool(self, name: str, arguments: dict) -> dict:
+        from repopilot.execution.lsp.protocol import ProtocolError
         async with self._lock:
             if not self.prepared or self._frozen:
                 raise ToolError('Workspace is not available for LSP')
@@ -336,7 +457,7 @@ class Workspace:
                 return await self._lsp_manager.execute(name, arguments)
             except WorkspaceError:
                 raise
-            except Exception:
+            except (ProtocolError, OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
                 await asyncio.shield(self.cleanup())
                 raise WorkspaceError('Language-server protocol failed; execution container was stopped') from None
 
@@ -378,10 +499,11 @@ class Workspace:
             return CommandResult(result['exit_code'], result['output'], result['truncated'])
 
     async def _prepare_environments(self, *, network: bool, verify: bool = False) -> dict:
-        program = Path(__file__).with_name('environment.py').read_text()
         previous = self._environment
         try:
-            self._environment = await self._helper('environment', {'program': program, 'network': network, 'verify': verify}, timeout=300)
+            self._environment = await self._helper(
+                'environment', {'network': network, 'verify': verify}, timeout=300,
+            )
         except ToolError as exc:
             self._environment = {**previous, 'ready': False, 'blocked_reason': str(exc), 'check_command': ''}
             raise WorkspaceError('Project environment planning failed: ' + str(exc), blocked=True) from None
@@ -442,7 +564,7 @@ class Workspace:
     async def tool(self, name: str, arguments: dict) -> dict:
         # The container compares the whole-file sha256 under the file lock; that
         # check is authoritative, so the host keeps no second copy of it.
-        if name not in {'read_file', 'search', 'edit_file', 'write_file'}:
+        if name not in {'read_file', 'search', 'list_files', 'delete_file', 'edit_file', 'write_file'}:
             raise ToolError('Unknown workspace tool')
         async with self._lock:
             return await self._helper(name, arguments)
@@ -455,11 +577,12 @@ class Workspace:
                 raise WorkspaceError('成果捕获先前失败，无法生成完整 Patch')
             if not self._frozen:
                 await self._close_lsp()
+                await self._stop_helper()
                 # Serialize under the exclusive lock: no future tools can start.
                 # The trusted serializer terminates and rechecks all namespace
                 # writers before reading; PID1 is our immutable sleeping program.
                 self._frozen = True
-                program = Path(__file__).with_name('container_helper.py').read_text()
+                program = _container_program()
                 try:
                     tracked = [p.relative_to(self.baseline).as_posix() for p in self.baseline.rglob('*')
                                if p.is_file() and '.git' not in p.relative_to(self.baseline).parts]
@@ -480,6 +603,7 @@ class Workspace:
 
     async def cleanup(self) -> None:
         await self._close_lsp()
+        await self._stop_helper()
         rc, out, _ = await self._docker('container', 'ls', '--all', '--filter', f'name=^/{self.container_name}$', '--format', '{{.Names}}', limit=4096)
         if rc:
             raise WorkspaceError('无法确认执行容器清理状态')

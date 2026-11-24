@@ -195,6 +195,8 @@ async def control_api(app_client, database):
         calls.append(str(request.url))
         if controls['source_status'] != 200:
             return httpx.Response(controls['source_status'], text='github-secret-marker')
+        if request.url.path == '/repos/example/repo':
+            return httpx.Response(200, json={'default_branch': 'main'})
         if '/commits/' in request.url.path:
             return httpx.Response(200, json={'sha': 'a' * 40})
         content = b'# Fixture repository\n'
@@ -211,6 +213,11 @@ async def control_api(app_client, database):
             })
         if '/git/blobs/' in request.url.path:
             return httpx.Response(200, content=b'wrong hash' if controls['bad_blob'] else content)
+        if request.url.path.endswith('/issues/1/comments'):
+            assert dict(request.url.params) == {
+                'sort': 'created', 'direction': 'desc', 'per_page': '30',
+            }
+            return httpx.Response(200, json=[])
         return httpx.Response(200, json={
             'number': 1, 'title': 'Example issue', 'body': controls['body'],
             'html_url': 'https://github.com/example/repo/issues/1',
@@ -225,7 +232,12 @@ async def control_api(app_client, database):
         content = make_goal(summary='模型实际输出').model_dump()
         if '不要升级依赖' in payload['messages'][-1]['content']:
             content['non_goals'] = ['依赖升级']
-        return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps(content, ensure_ascii=False)}}]})
+        frame = {'choices': [{
+            'index': 0, 'delta': {'role': 'assistant', 'content': json.dumps(content, ensure_ascii=False)},
+            'finish_reason': 'stop',
+        }]}
+        body = b'data: ' + json.dumps(frame, ensure_ascii=False).encode() + b'\n\ndata: [DONE]\n\n'
+        return httpx.Response(200, headers={'Content-Type': 'text/event-stream'}, content=body)
 
     async with app_client(
         master_key=key, github_transport=httpx.MockTransport(source_transport),

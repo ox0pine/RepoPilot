@@ -4,7 +4,6 @@ import asyncio
 import json
 
 import pytest
-
 from conftest import real_docker
 from test_environments import node_project, python_project
 

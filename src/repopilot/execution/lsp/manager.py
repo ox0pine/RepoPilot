@@ -381,7 +381,7 @@ class LspManager:
 
     async def _plan(self, edit: dict, snapshot: dict) -> dict:
         if not isinstance(edit, dict):
-            raise ValueError('Invalid workspace edit')
+            raise TypeError('Invalid workspace edit')
         operations = []
         expected = {}
         virtual: dict[str, dict | None] = {}

@@ -1,6 +1,7 @@
 """Trusted program sent by the controller to python3; never loaded from the repository."""
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -21,6 +23,11 @@ IGNORED_DIRECTORIES = {
     '.next', '.nuxt', 'vendor', '.pytest_cache', '.mypy_cache', '.ruff_cache',
     '.yarn', '.pnpm-store',
 }
+_FATAL_ERRORS = (
+    ArithmeticError, AttributeError, EOFError, LookupError, NameError, RuntimeError,
+    StopIteration, TypeError, subprocess.SubprocessError, tarfile.TarError,
+)
+_TRANSFER_ERRORS = (ValueError, UnicodeError, OSError, *_FATAL_ERRORS)
 
 
 def path(value: str, *, new: bool = False) -> Path:
@@ -54,6 +61,77 @@ def file_bytes(target: Path) -> bytes:
     if len(data) > MAX_FILE:
         raise ValueError('File exceeds 1 MiB')
     return data
+
+
+def _run_rg(arguments: list[str]) -> tuple[int, bytes, bytes, bool]:
+    """Run ripgrep without allowing either output stream to grow without bound."""
+    proc = subprocess.Popen(['rg', *arguments], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+    selector = selectors.DefaultSelector()
+    streams = []
+    states = {}
+    for stream, limit in ((proc.stdout, 512 * 1024), (proc.stderr, 16 * 1024)):
+        os.set_blocking(stream.fileno(), False)
+        state = [bytearray(), 0, limit]
+        selector.register(stream, selectors.EVENT_READ, state)
+        streams.append(stream)
+        states[stream] = state
+    deadline = time.monotonic() + 30
+    limited = False
+    timed_out = False
+    try:
+        while streams:
+            if proc.poll() is None:
+                timed_out = timed_out or time.monotonic() >= deadline
+                limited = limited or any(state[1] > state[2] for state in states.values())
+                if timed_out or limited:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+            for key, _ in selector.select(.05):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    streams.remove(key.fileobj)
+                    continue
+                data, total, limit = key.data
+                data.extend(chunk[:max(0, limit - len(data))])
+                key.data[1] = total + len(chunk)
+        returncode = proc.wait(timeout=2)
+    finally:
+        selector.close()
+        for stream in streams:
+            stream.close()
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=2)
+    limited = limited or any(state[1] > state[2] for state in states.values())
+    if timed_out:
+        raise ValueError('Search timed out')
+    return returncode, bytes(states[proc.stdout][0]), bytes(states[proc.stderr][0]), limited
+
+
+def _glob_match(target: Path, pattern: str) -> bool:
+    parts = pattern.split('/')
+    previous = [False] * (len(parts) + 1)
+    previous[0] = True
+    for index, part in enumerate(parts, 1):
+        if part == '**':
+            previous[index] = previous[index - 1]
+    for value in target.parts:
+        current = [False] * (len(parts) + 1)
+        for index, part in enumerate(parts, 1):
+            if part == '**':
+                current[index] = current[index - 1] or previous[index]
+            else:
+                current[index] = previous[index - 1] and fnmatch.fnmatchcase(value, part)
+        previous = current
+    return previous[-1]
 
 
 def residuals() -> list[int]:
@@ -139,10 +217,14 @@ def execute(name: str, args: dict) -> dict:
         return shell(args['command'], args['timeout'], args.get('cwd', '.'), args.get('environment'))
     if name == 'environment':
         stop_residuals()
-        namespace = {'__name__': 'repopilot_environment', 'IGNORED_DIRECTORIES': IGNORED_DIRECTORIES}
+        actions = globals().get('ENV_ACTIONS')
+        prepare = globals().get('prepare_environments')
+        if not isinstance(actions, list) or not callable(prepare):
+            raise RuntimeError('Trusted environment module was not bundled')
         try:
-            exec(compile(args['program'], '<trusted-environment>', 'exec'), namespace)
-            return namespace['prepare_environments'](ROOT, network=args.get('network', False), verify=args.get('verify', False))
+            # A long-lived helper must not accumulate action logs.
+            actions.clear()
+            return prepare(ROOT, network=args.get('network', False), verify=args.get('verify', False))
         finally:
             stop_residuals()
     if name == 'lsp_read':
@@ -176,8 +258,8 @@ def execute(name: str, args: dict) -> dict:
         if not isinstance(operations, list) or len(operations) > 100 or not isinstance(expected, dict) or len(expected) > 20000:
             raise ValueError('Workspace edit exceeds bounds')
         backups = {}
-        for name, digest in expected.items():
-            target = path(name, new=True)
+        for file_name, digest in expected.items():
+            target = path(file_name, new=True)
             if digest is None:
                 if target.exists():
                     raise ValueError('Workspace edit target already exists')
@@ -189,12 +271,12 @@ def execute(name: str, args: dict) -> dict:
             names = [operation['path']] + ([operation['old_path']] if kind == 'rename' else [])
             if kind not in {'text', 'create', 'rename', 'delete'}:
                 raise ValueError('Unsupported workspace edit operation')
-            for name in names:
-                target = path(name, new=True)
-                if name not in expected:
+            for file_name in names:
+                target = path(file_name, new=True)
+                if file_name not in expected:
                     raise ValueError('Every affected path requires an expected version')
-                touched.add(name)
-                backups[name] = (file_bytes(target), stat.S_IMODE(target.stat().st_mode)) if target.exists() else None
+                touched.add(file_name)
+                backups[file_name] = (file_bytes(target), stat.S_IMODE(target.stat().st_mode)) if target.exists() else None
             if kind in {'text', 'create'} and len(operation['content'].encode('utf-8')) > MAX_FILE:
                 raise ValueError('Workspace edit file exceeds 1 MiB')
         def replace(target, data, mode=0o644):
@@ -225,15 +307,15 @@ def execute(name: str, args: dict) -> dict:
                         raise ValueError('Rename target exists')
                     os.replace(path(operation['old_path']), target)
         except BaseException:
-            for name, backup in backups.items():
-                target = path(name, new=True)
+            for file_name, backup in backups.items():
+                target = path(file_name, new=True)
                 if backup is None:
                     if target.exists():
                         target.unlink()
                 else:
                     replace(target, *backup)
             raise
-        return {'applied': True, 'files': [{'path': name, 'sha256': hashlib.sha256(file_bytes(path(name))).hexdigest() if path(name, new=True).exists() else None} for name in sorted(touched)]}
+        return {'applied': True, 'files': [{'path': file_name, 'sha256': hashlib.sha256(file_bytes(path(file_name))).hexdigest() if path(file_name, new=True).exists() else None} for file_name in sorted(touched)]}
     target = path(args.get('path', '.'), new=name == 'write_file')
     if name == 'read_file':
         data = file_bytes(target)
@@ -264,28 +346,118 @@ def execute(name: str, args: dict) -> dict:
         query = args['query']
         if not isinstance(query, str) or not query or '\x00' in query:
             raise ValueError('Search requires a nonempty literal string')
-        candidates = [target] if target.is_file() else sorted(target.rglob('*'))
+        relative_target = target.relative_to(ROOT)
+        directory_parts = relative_target.parts if target.is_dir() else relative_target.parts[:-1]
+        if any(part in IGNORED_DIRECTORIES for part in directory_parts):
+            return {'matches': [], 'truncated': False}
+        command = [
+            '--json', '--fixed-strings', '--hidden', '--no-ignore', '--no-config',
+            '--with-filename', '--line-number', '--color=never', '--sort=path',
+            '--max-columns=4096', '--max-columns-preview', '--max-count=101',
+            f'--max-filesize={MAX_FILE}',
+        ]
+        for ignored in sorted(IGNORED_DIRECTORIES):
+            command.extend(['--glob', f'!**/{ignored}', '--glob', f'!**/{ignored}/**'])
+        command.extend(['--', query, relative_target.as_posix()])
+        returncode, output, errors, limited = _run_rg(command)
+        if returncode == 1 and not limited:
+            return {'matches': [], 'truncated': False}
+        if returncode != 0 and not (limited and returncode == -signal.SIGKILL):
+            detail = errors[:2048].decode('utf-8', errors='replace').strip()
+            raise ValueError('Search failed' + (f': {detail}' if detail else ''))
+        if limited and errors:
+            detail = errors[:2048].decode('utf-8', errors='replace').strip()
+            raise ValueError('Search failed' + (f': {detail}' if detail else ''))
         matches = []
         size = 0
-        for candidate in candidates:
+        clipped = False
+        lines = output.splitlines()
+        for index, encoded in enumerate(lines):
             try:
-                safe = path(candidate.relative_to(ROOT).as_posix())
-                if not safe.is_file():
-                    continue
-                text = file_bytes(safe).decode('utf-8')
-                if '\x00' in text:
-                    continue
+                message = json.loads(encoded)
             except (ValueError, UnicodeError):
+                if limited and index == len(lines) - 1:
+                    break
+                raise ValueError('Search returned invalid output') from None
+            if message.get('type') != 'match':
                 continue
-            for number, line in enumerate(text.splitlines(), 1):
-                if query in line:
-                    row = {'path': safe.relative_to(ROOT).as_posix(), 'line': number, 'content': line}
-                    row_size = len(json.dumps(row, ensure_ascii=False).encode())
-                    if len(matches) == 100 or size + row_size > 15000:
-                        return {'matches': matches, 'truncated': True}
-                    matches.append(row)
-                    size += row_size
-        return {'matches': matches, 'truncated': False}
+            data = message['data']
+            name = data.get('path', {}).get('text')
+            content = data.get('lines', {}).get('text')
+            number = data.get('line_number')
+            # Ripgrep uses base64 objects for non-UTF-8 paths/lines; neither is
+            # safe to expose through this UTF-8-only tool.
+            if not isinstance(name, str) or not isinstance(content, str):
+                continue
+            if type(number) is not int or number < 1:
+                raise ValueError('Search returned invalid output')
+            candidate = Path(name)
+            if candidate.is_absolute() or '..' in candidate.parts:
+                raise ValueError('Search returned an unsafe path')
+            if '\x00' in content:
+                continue
+            content = content.removesuffix('\n').removesuffix('\r')
+            encoded_content = content.encode('utf-8')
+            row_truncated = len(encoded_content) > 4096
+            if row_truncated:
+                suffix = '\n[行内容已截断]'
+                content = encoded_content[:4096 - len(suffix.encode())].decode(
+                    'utf-8', errors='ignore',
+                ) + suffix
+            clipped = clipped or row_truncated
+            row = {'path': candidate.as_posix(), 'line': number, 'content': content,
+                   'truncated': row_truncated}
+            row_size = len(json.dumps(row, ensure_ascii=False).encode())
+            if len(matches) == 100 or size + row_size > 15000:
+                return {'matches': matches, 'truncated': True}
+            matches.append(row)
+            size += row_size
+        return {'matches': matches, 'truncated': limited or clipped}
+    if name == 'list_files':
+        if not target.is_dir():
+            raise ValueError('List path must be a directory')
+        pattern = args.get('glob', '**/*')
+        if not isinstance(pattern, str) or not pattern or '\x00' in pattern or '\\' in pattern or pattern.startswith('/'):
+            raise ValueError('Invalid file glob')
+        pattern = '/'.join(part for part in pattern.split('/') if part != '.')
+        if not pattern or any(part in ('', '..') for part in pattern.split('/')):
+            raise ValueError('Invalid file glob')
+        relative_target = target.relative_to(ROOT)
+        if any(part in IGNORED_DIRECTORIES for part in relative_target.parts):
+            return {'files': [], 'truncated': False}
+        files = []
+        size = 0
+        visited = 0
+        for directory, dirs, names in os.walk(target, followlinks=False):
+            visited += len(dirs) + len(names)
+            if visited > 20000:
+                return {'files': files, 'truncated': True}
+            dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRECTORIES and not (Path(directory) / d).is_symlink())
+            for filename in sorted(names):
+                candidate = Path(directory) / filename
+                try:
+                    safe = path(candidate.relative_to(ROOT).as_posix())
+                    if not safe.is_file():
+                        continue
+                except ValueError:
+                    continue
+                if not _glob_match(safe.relative_to(target), pattern):
+                    continue
+                row = safe.relative_to(ROOT).as_posix()
+                row_size = len(json.dumps(row, ensure_ascii=False).encode())
+                if len(files) == 200 or size + row_size > 15000:
+                    return {'files': files, 'truncated': True}
+                files.append(row)
+                size += row_size
+        return {'files': files, 'truncated': False}
+    if name == 'delete_file':
+        if not target.is_file():
+            raise ValueError('Expected a regular file')
+        data = file_bytes(target)
+        if hashlib.sha256(data).hexdigest() != args['expected_sha256']:
+            raise ValueError('File changed; read it again before deleting')
+        target.unlink()
+        return {'deleted': True}
     if name == 'edit_file':
         data = file_bytes(target)
         if hashlib.sha256(data).hexdigest() != args['expected_sha256']:
@@ -398,21 +570,50 @@ def transfer(mode: str) -> None:
                 archive.addfile(info)
 
 
+def handle_request(encoded: str | bytes) -> dict:
+    try:
+        request = json.loads(encoded)
+        result = execute(request['name'], request['arguments'])
+        return {'ok': True, 'result': result}
+    except (ValueError, UnicodeError, OSError) as exc:
+        return {'ok': False, 'error': str(exc)}
+    except _FATAL_ERRORS:
+        return {'ok': False, 'fatal': True, 'error': 'Container helper failed'}
+
+
+def serve() -> None:
+    # Requests are line framed just like responses. An oversized line cannot be
+    # safely resynchronized, so report a fatal failure and close the session.
+    max_request = 128 * 1024 * 1024
+    while True:
+        line = sys.stdin.buffer.readline(max_request + 1)
+        if not line:
+            return
+        if len(line) > max_request:
+            response = {'ok': False, 'fatal': True, 'error': 'Container helper request exceeds limit'}
+        else:
+            response = handle_request(line)
+        print(json.dumps(response, ensure_ascii=False), flush=True)
+        if response.get('fatal'):
+            raise SystemExit(1)
+
+
 def main() -> None:
+    if len(sys.argv) == 2 and sys.argv[1] == 'serve':
+        serve()
+        return
     try:
         if len(sys.argv) == 2:
             try:
                 transfer(sys.argv[1])
-            except Exception:
+            except _TRANSFER_ERRORS:
                 print('Trusted archive transfer failed', file=sys.stderr)
                 raise SystemExit(1)
             return
-        request = json.load(sys.stdin)
-        result = execute(request['name'], request['arguments'])
-        print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False))
+        print(json.dumps(handle_request(sys.stdin.read()), ensure_ascii=False))
     except (ValueError, UnicodeError, OSError) as exc:
         print(json.dumps({'ok': False, 'error': str(exc)}, ensure_ascii=False))
-    except Exception:
+    except _FATAL_ERRORS:
         print(json.dumps({'ok': False, 'fatal': True, 'error': 'Container helper failed'}))
 
 

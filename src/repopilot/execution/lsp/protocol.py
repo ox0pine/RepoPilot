@@ -86,7 +86,7 @@ class JsonRpcClient:
                 await self._send({'jsonrpc': '2.0', 'id': message['id'], 'result': result})
             except JsonRpcError as exc:
                 await self._send({'jsonrpc': '2.0', 'id': message['id'], 'error': {'code': exc.code, 'message': str(exc)}})
-            except Exception:
+            except (ProtocolError, OSError, RuntimeError, TypeError, ValueError, KeyError, AttributeError):
                 await self._send({'jsonrpc': '2.0', 'id': message['id'], 'error': {'code': -32603, 'message': 'Client request failed'}})
         elif self.notification_handler is not None:
             await self.notification_handler(method, params)
@@ -128,7 +128,7 @@ class JsonRpcClient:
                 task.add_done_callback(self._handler_done)
         except asyncio.CancelledError:
             pass
-        except Exception as exc:
+        except (ProtocolError, OSError, ValueError, EOFError, RuntimeError, asyncio.LimitOverrunError) as exc:
             self.failure = str(exc)[:4096] or 'Language server disconnected'
         finally:
             self.closed = True

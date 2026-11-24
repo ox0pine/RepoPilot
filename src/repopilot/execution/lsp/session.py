@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
@@ -164,7 +165,7 @@ class Session:
             try:
                 response = await self.bridge.client.request('workspace/executeCommand', {'command': 'typescript.tsserverRequest', 'arguments': [command, arguments, {'isAsync': True, 'lowPriority': True}]})
                 await self.client.notify('tsserver/response', [[sequence, response.get('body') if isinstance(response, dict) else None]])
-            except Exception as exc:
+            except (ProtocolError, JsonRpcError, TimeoutError, OSError, RuntimeError, TypeError, ValueError, AttributeError) as exc:
                 self.bridge_failure = str(exc)[:1024]
                 await self.client.notify('tsserver/response', [[sequence, None]])
 
@@ -200,11 +201,9 @@ class Session:
     async def close(self) -> None:
         unconfirmed = self.shutdown_unconfirmed
         if self.client is not None and not self.client.closed:
-            try:
+            with suppress(Exception):
                 await self.client.request('shutdown', None, timeout=2)
                 await self.client.notify('exit', None)
-            except Exception:
-                pass
         if self.client is not None:
             await self.client.close()
         if self.process is not None:

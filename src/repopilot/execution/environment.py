@@ -37,8 +37,11 @@ def discover_projects(root: Path) -> list[dict]:
             if target.is_symlink() or not stat.S_ISREG(target.stat().st_mode) or target.stat().st_size > 1024 * 1024:
                 raise ValueError('Unsafe or oversized project manifest')
             data = tomllib.loads(target.read_text()) if language == 'python' else json.loads(target.read_text())
-            if not isinstance(data, dict):
-                raise ValueError('Project manifest must contain an object')
+            match data:
+                case dict():
+                    pass
+                case _:
+                    raise ValueError('Project manifest must contain an object')
             if language == 'typescript' and any('vue' in data.get(key, {}) for key in ('dependencies', 'devDependencies')):
                 language = 'vue'
             projects.append({'root': current.relative_to(root).as_posix(), 'language': language, 'manifest': manifest, 'data': data})
@@ -57,7 +60,7 @@ def discover_projects(root: Path) -> list[dict]:
 
 def python_compatible(requirement: str, version: str = '3.12.11') -> bool:
     if not isinstance(requirement, str):
-        raise ValueError('requires-python must be a string')
+        raise TypeError('requires-python must be a string')
     if '/opt/lsp/python' not in sys.path:
         sys.path.append('/opt/lsp/python')
     from packaging.specifiers import SpecifierSet
@@ -66,8 +69,8 @@ def python_compatible(requirement: str, version: str = '3.12.11') -> bool:
 
 def node_compatible(requirement: str, version: str = '22.16.0') -> bool:
     if not isinstance(requirement, str):
-        raise ValueError('Node engine must be a string')
-    result = subprocess.run(['node', '-e', 'const s=require("/opt/lsp/node_modules/semver");const r=process.argv[1];if(s.validRange(r)===null)process.exit(2);process.exit(s.satisfies(process.argv[2],r)?0:1)', requirement, version], capture_output=True, timeout=10)
+        raise TypeError('Node engine must be a string')
+    result = subprocess.run(['node', '-e', 'const s=require("/opt/lsp/node_modules/semver");const r=process.argv[1];if(s.validRange(r)===null)process.exit(2);process.exit(s.satisfies(process.argv[2],r)?0:1)', requirement, version], capture_output=True, timeout=10, check=False)
     if result.returncode == 2:
         raise ValueError('Invalid Node semver range')
     return result.returncode == 0
@@ -129,12 +132,12 @@ def _python_toolchain(requirement: str, network: bool) -> tuple[str, str]:
     for version in sorted(versions, key=lambda v: tuple(map(int, v.split('.'))), reverse=True):
         if not python_compatible(requirement, version):
             continue
-        found = subprocess.run(['uv', 'python', 'find', '--no-python-downloads', version], capture_output=True, text=True, timeout=15)
+        found = subprocess.run(['uv', 'python', 'find', '--no-python-downloads', version], capture_output=True, text=True, timeout=15, check=False)
         if found.returncode and network:
             ok, output = _environment_command(['uv', 'python', 'install', version], Path('/tmp'), True)
             if not ok:
                 raise ValueError('Automatic Python provisioning failed: ' + output)
-            found = subprocess.run(['uv', 'python', 'find', '--no-python-downloads', version], capture_output=True, text=True, timeout=15)
+            found = subprocess.run(['uv', 'python', 'find', '--no-python-downloads', version], capture_output=True, text=True, timeout=15, check=False)
         if found.returncode == 0:
             return found.stdout.strip(), version
         raise ValueError('Compatible Python is not installed and offline provisioning is unavailable')
@@ -145,8 +148,8 @@ def _node_toolchain(requirement: str, network: bool) -> tuple[str, str]:
     import hashlib
     import platform
     import tarfile
-    import urllib.request
     import urllib.parse
+    import urllib.request
     current = subprocess.check_output(['node', '--version'], text=True, timeout=10).strip().removeprefix('v')
     if node_compatible(requirement, current):
         return '/usr/local/bin', current
@@ -184,7 +187,7 @@ def _node_toolchain(requirement: str, network: bool) -> tuple[str, str]:
             return str(destination / 'bin'), version
         if not network:
             raise ValueError('Compatible Node is unavailable offline')
-        def download(name, maximum):
+        def download(name, maximum, version=version):
             with opener.open(f'https://nodejs.org/dist/v{version}/{name}', timeout=45) as response:
                 data = response.read(maximum + 1)
             if len(data) > maximum:
@@ -277,9 +280,9 @@ def _workspace_patterns(root: Path, project: dict) -> list[str]:
 
 def _workspace_match(relative: str, pattern: str) -> bool:
     import fnmatch
-    from functools import lru_cache
+    from functools import cache
     names, parts = relative.split('/'), pattern.removeprefix('./').rstrip('/').split('/')
-    @lru_cache(maxsize=None)
+    @cache
     def match(i: int, j: int) -> bool:
         if j == len(parts):
             return i == len(names)
@@ -344,8 +347,8 @@ def _package_manager(manager: str, version: str, node_bin: str, network: bool) -
 
 
 def _manager_version(manager: str, requirement: str, network: bool) -> str:
-    import urllib.request
     import urllib.parse
+    import urllib.request
     class OfficialRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             parsed = urllib.parse.urlsplit(newurl)
@@ -566,7 +569,7 @@ def prepare_environments(root: Path, *, network: bool = False, verify: bool = Fa
                 reason = 'Discovered stdlib unittest tests'
         else:
             scripts = manifest.get('scripts', {})
-            selected = next((key for key in ('test', 'typecheck', 'build') if isinstance(scripts.get(key), str) and scripts[key].strip() and not re.search(r'^\s*(?:echo\b|true\b|exit\s+0)|echo\s+.*(?:no test|not implemented)|exit\s+1', scripts[key], re.I)), None)
+            selected = next((key for key in ('test', 'typecheck', 'build') if isinstance(scripts.get(key), str) and scripts[key].strip() and not re.search(r'^\s*(?:echo\b|true\b|exit\s+0)|echo\s+.*(?:no test|not implemented)|exit\s+1', scripts[key], re.IGNORECASE)), None)
             if selected:
                 manager = project['package_manager'].split('@')[0]
                 command = shlex.quote(project['package_manager_executable']) + ' run ' + selected

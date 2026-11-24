@@ -299,13 +299,17 @@ async def test_patch_applies_binary_new_deleted_mode_and_tracked_ignored_files(t
     patch_file.write_text(patch)
     fresh = tmp_path / 'fresh'
     shutil.copytree(baseline, fresh)
-    code, output = await command('git', 'apply', '--binary', str(patch_file), cwd=fresh)
+    await command('git', 'init', '--quiet', cwd=fresh)
+    await command('git', 'config', 'core.fileMode', 'true', cwd=fresh)
+    await command('git', 'add', '--force', '.', cwd=fresh)
+    code, output = await command('git', 'apply', '--index', '--binary', str(patch_file), cwd=fresh)
     assert code == 0, output
     assert not (fresh / 'deleted.txt').exists()
     assert (fresh / 'binary.dat').read_bytes() == (final / 'binary.dat').read_bytes()
     assert (fresh / 'new.bin').read_bytes() == (final / 'new.bin').read_bytes()
     assert (fresh / 'new.txt').read_text() == 'new source\n'
-    assert (fresh / 'script.sh').stat().st_mode & 0o777 == 0o755
+    _, script_index = await command('git', 'ls-files', '--stage', '--', 'script.sh', cwd=fresh)
+    assert script_index.split()[0] == '100755'
     assert (fresh / 'ignored.txt').read_bytes() == (final / 'ignored.txt').read_bytes()
     assert (fresh / 'ignored-dir/tracked.txt').read_bytes() == (final / 'ignored-dir/tracked.txt').read_bytes()
     assert (fresh / 'node_modules/tracked.js').read_text() == 'changed vendored source\n'

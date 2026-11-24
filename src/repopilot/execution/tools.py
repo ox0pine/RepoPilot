@@ -24,6 +24,16 @@ class SearchArguments(Arguments):
     path: StrictStr = '.'
 
 
+class ListFilesArguments(Arguments):
+    path: StrictStr = '.'
+    glob: StrictStr = Field(default='**/*', min_length=1, max_length=256)
+
+
+class DeleteArguments(Arguments):
+    path: StrictStr
+    expected_sha256: StrictStr = Field(pattern=r'^[0-9a-f]{64}$')
+
+
 class EditArguments(Arguments):
     path: StrictStr
     expected_sha256: StrictStr = Field(pattern=r'^[0-9a-f]{64}$')
@@ -88,8 +98,9 @@ class ApplyWorkspaceEditArguments(Arguments):
 
 
 ARGUMENT_MODELS = {
-    'read_file': ReadArguments, 'search': SearchArguments,
-    'edit_file': EditArguments, 'write_file': WriteArguments, 'shell': ShellArguments,
+    'read_file': ReadArguments, 'search': SearchArguments, 'list_files': ListFilesArguments,
+    'delete_file': DeleteArguments, 'edit_file': EditArguments,
+    'write_file': WriteArguments, 'shell': ShellArguments,
     'lsp_status': ProjectArguments, 'lsp_diagnostics': ProjectArguments,
     'lsp_hover': PositionArguments, 'lsp_definition': PositionArguments,
     'lsp_type_definition': PositionArguments, 'lsp_implementation': PositionArguments,
@@ -117,7 +128,7 @@ def validate_batch(raw_calls: object, seen_call_ids: set[str]) -> tuple[ToolCall
     calls: list[ToolCall] = []
     ids: set[str] = set()
     # Import locally to keep the JSON parser shared with the HTTP adapter.
-    from repopilot.execution.model import strict_json
+    from repopilot.integration.model_stream import strict_json
     for raw in raw_calls:
         if not isinstance(raw, dict) or set(raw) != {'id', 'type', 'function'} or raw['type'] != 'function':
             raise ProtocolError('模型工具调用格式无效')
@@ -141,8 +152,10 @@ def validate_batch(raw_calls: object, seen_call_ids: set[str]) -> tuple[ToolCall
                 # Overwrite with the normalized path: one file has one identity.
                 args['path'] = relative_path(
                     args['path'],
-                    allow_dot=name in {'search', 'lsp_status', 'lsp_diagnostics', 'lsp_workspace_symbols'},
+                    allow_dot=name in {'search', 'list_files', 'lsp_status', 'lsp_diagnostics', 'lsp_workspace_symbols'},
                 )
+            if name == 'list_files':
+                args['glob'] = relative_path(args['glob'])
             if name == 'read_file' and not 0 <= args['end_line'] - args['start_line'] < 200:
                 raise ValueError('Invalid line range')
             for key in ('cwd', 'project'):
@@ -165,6 +178,8 @@ def tool_definitions() -> list[dict]:
     descriptions = {
         'read_file': 'Read at most 200 lines/16KiB of a UTF-8 file; use returned whole-file sha256 for editing.',
         'search': 'Search a literal string in workspace files, at most 100 matches/16KiB.',
+        'list_files': 'List files below a directory using a workspace-relative glob, at most 200 paths/16KiB.',
+        'delete_file': 'Delete one regular file only if its whole-file sha256 is unchanged.',
         'edit_file': 'Replace exactly one occurrence after reading the file, requiring its unchanged sha256.',
         'write_file': 'Create a new file only; existing files require read_file and edit_file.',
         'shell': 'Run /bin/sh in an automatically prepared project environment; optional relative cwd/project; 60 seconds, 32KiB output. LSP sessions restart afterward.',

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from itertools import pairwise
+
 
 def _lines(text: str) -> list[str]:
     # split('\n') retains the valid empty final LSP line.
@@ -8,7 +10,7 @@ def _lines(text: str) -> list[str]:
 
 def to_lsp_position(text: str, line: int, column: int) -> dict[str, int]:
     if isinstance(line, bool) or isinstance(column, bool) or not isinstance(line, int) or not isinstance(column, int):
-        raise ValueError('Positions must be integers')
+        raise TypeError('Positions must be integers')
     lines = _lines(text)
     if not 1 <= line <= len(lines):
         raise ValueError('Line outside document')
@@ -54,7 +56,7 @@ def apply_text_edits(text: str, edits: list[dict]) -> str:
             raise ValueError('Invalid text edit')
         prepared.append((start, end, replacement))
     prepared.sort(key=lambda item: (item[0], item[1]))
-    for previous, current in zip(prepared, prepared[1:]):
+    for previous, current in pairwise(prepared):
         if previous[1] > current[0] or previous[0] == current[0]:
             raise ValueError('Overlapping text edits')
     for start, end, replacement in reversed(prepared):
