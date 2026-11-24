@@ -16,7 +16,7 @@
 - 任务列表聚合最新 Run/交付状态，支持仓库筛选、搜索、归档/恢复和 revision-fenced 删除。新建任务可从 Issue 填充仓库并解析分支/默认分支 HEAD；来源快照有界纳入最新与维护者评论。
 - Run 读详情/增量 progress 不再争抢行写锁；前端时间线显示阶段、轮次、工具耗时与 Token，活跃轮询不重复传输 Patch。Diff 支持 C-quoted/空格路径、重命名和二进制，按文件折叠并每批最多 300 行懒展开。
 - 交付按仓库 `permissions.push` 支持有写权的组织仓库；POST 202 后在请求外执行 Git，保留单飞、租约和远端冲突核对。分支/Commit 默认带入 Issue、Run、Goal，可显式使用受控模板，失败只手动重试，不创建 PR 或合并。
-- 新增 GitHub Actions（Ruff、后端 pytest、真实 Docker 场景、Vitest、前端构建）以及 Patch、增量事件、来源输入和 store 竞态测试。全仓 Ruff 基线告警清零。专用 `repopilot` Conda 环境补入 ripgrep；临时测试服务环境和数据在验证后删除。
+- 新增 GitHub Actions（Ruff、后端 pytest、真实 Docker 场景、Vitest、前端构建）以及 Patch、增量事件、来源输入和 store 竞态测试。全仓 Ruff 基线告警清零。专用 `repopilot` Conda 环境补入 ripgrep；CI 宿主显式安装 ripgrep，真实容器测试改验隔离缓存卷并排除 Helper 进程误报。临时测试服务环境和数据在验证后删除。
 
 验证：独立临时 PostgreSQL/Redis 上全量后端 `671 passed, 55 skipped`（当前用户无 Docker socket 权限，未启用真实 Docker 场景）；全仓 Ruff 通过；前端 `19 passed`，`npm ci`、生产构建与 Compose 配置通过。真实浏览器覆盖登录、任务聚合/搜索、Worker 离线、Run 时间线/Token、Patch 展开、Issue 自动填充及 390px 无横向溢出。测试中的 DSA 公钥用例仍产生一条上游弃用警告。
 

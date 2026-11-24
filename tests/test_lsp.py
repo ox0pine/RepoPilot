@@ -174,8 +174,8 @@ async def test_real_definitions_references_diagnostics_and_crossfile_rename(
 @real_docker
 async def test_real_multi_file_plan_rejects_stale_hash_atomically(docker_workspace):
     async with docker_workspace(PYTHON_FILES, setup=True) as (workspace, _):
-        plan = await lsp(workspace, 'rename', path='consumer.py', new_name='welcome',
-                         **public_position(PYTHON_FILES['consumer.py'], 'greeting', occurrence=1))
+        plan = await lsp(workspace, 'rename', path='library.py', new_name='welcome',
+                         **public_position(PYTHON_FILES['library.py'], 'greeting'))
         original = await workspace.tool('read_file', {'path': 'library.py'})
         await workspace.tool('edit_file', {
             'path': 'library.py', 'expected_sha256': original['sha256'],
@@ -443,7 +443,8 @@ async def test_real_cancelled_semantic_request_closes_language_server_processes(
             'markers=("pyright", "typescript-language-server", "vue-language-server"); '
             'print(json.dumps([int(p.name) for p in pathlib.Path("/proc").iterdir() '
             'if p.name.isdigit() and int(p.name)!=os.getpid() '
-            'and (p/"cmdline").exists() '
+            'and (p/"cmdline").exists() and (p/"comm").exists() '
+            'and (p/"comm").read_text().strip() == "node" '
             'and any(m in (p/"cmdline").read_bytes().decode(errors="replace") for m in markers)]))'
         )
         rc, output, error = await workspace._docker(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import os
@@ -338,7 +339,12 @@ async def test_real_docker_source_import_permissions_mounts_and_network(docker_w
         assert code == 0, output
         container = json.loads(output)[0]
         assert container['Image'] == image_id
-        assert container['Mounts'] == []
+        digest = hashlib.sha256(source().repository_url.encode()).hexdigest()
+        mounts = {mount['Destination']: mount for mount in container['Mounts']}
+        assert set(mounts) == {'/home/runner/.cache/uv', '/home/runner/.npm'}
+        assert mounts['/home/runner/.cache/uv']['Name'] == f'repopilot-uv-{digest}'
+        assert mounts['/home/runner/.npm']['Name'] == f'repopilot-npm-{digest}'
+        assert all(mount['Type'] == 'volume' and mount['RW'] for mount in mounts.values())
         host = container['HostConfig']
         assert host['ReadonlyRootfs'] is True
         assert 'ALL' in [item.upper() for item in host['CapDrop']]
