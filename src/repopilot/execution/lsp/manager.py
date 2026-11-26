@@ -76,8 +76,12 @@ class LspManager:
                 if len(json.dumps(result, ensure_ascii=False).encode()) > 128 * 1024:
                     return {'status': 'error', 'message': 'LSP result exceeds safe output limit'}
                 return result
-            except asyncio.CancelledError:
-                await asyncio.shield(self.close())
+            except asyncio.CancelledError as cancellation:
+                try:
+                    await asyncio.shield(self.close())
+                # Cleanup failures must not make cancelled execution recoverable.
+                except Exception:  # noqa: BLE001
+                    cancellation.add_note('Language server cleanup failed during cancellation')
                 raise
             except JsonRpcError as exc:
                 status = 'unsupported' if exc.code == -32601 else ('not_ready' if exc.code in (-32801, -32802) else 'error')
@@ -198,8 +202,12 @@ class LspManager:
                 session = session.bridge or session
                 if session.capabilities.get('workspaceSymbolProvider'):
                     supported = True
-                    symbols.extend((await session.client.request('workspace/symbol', {'query': query}) or [])[:200])
-            return {'status': 'ok' if supported else 'unsupported', 'data': await self._normalize(symbols[:200]), 'truncated': len(symbols) > 200}
+                    symbols.extend(await session.client.request('workspace/symbol', {'query': query}) or [])
+            omitted = max(0, len(symbols) - 200)
+            result = {'status': 'ok' if supported else 'unsupported', 'data': await self._normalize(symbols), 'truncated': bool(omitted)}
+            if omitted:
+                result['omitted'] = omitted
+            return result
         project = self._project(projects, path)
         if project is None or not project.get('ready', True):
             return {'status': 'not_ready', 'message': (project or {}).get('blocked_reason') or 'No configured project language environment'}
@@ -275,7 +283,14 @@ class LspManager:
                 values = await session.client.request('callHierarchy/' + ('incomingCalls' if direction == 'incoming' else 'outgoingCalls'), {'item': item})
                 calls.append({'item': item, 'calls': (values or [])[:100]})
             result = calls
-        return {'status': 'ok', 'data': await self._normalize(result, path)}
+        normalized = await self._normalize(result, path)
+        response = {'status': 'ok', 'data': normalized}
+        if name == 'references':
+            omitted = max(0, len(result) - 200) if isinstance(result, list) else 0
+            response['truncated'] = bool(omitted)
+            if omitted:
+                response['omitted'] = omitted
+        return response
 
     async def _diagnostics(self, projects: list[dict], path: str) -> dict:
         snapshot = await self._sync()
@@ -326,15 +341,21 @@ class LspManager:
             data.append({'path': file, 'version': value['version'], 'diagnostics': await self._normalize(value['diagnostics'], file)})
         return {'status': 'ok', 'data': data}
 
-    async def _normalize(self, value, context_path: str | None = None, *, depth: int = 0):
+    async def _normalize(self, value, context_path: str | None = None, *, depth: int = 0, _read_cache: dict[str, dict] | None = None):
         if depth > 20:
             raise ValueError('LSP result nesting exceeds limit')
+        read_cache = {} if _read_cache is None else _read_cache
         if isinstance(value, list):
-            return [await self._normalize(item, context_path, depth=depth + 1) for item in value[:200]]
+            items = [await self._normalize(item, context_path, depth=depth + 1, _read_cache=read_cache) for item in value[:200]]
+            if len(value) > 200:
+                items.append({'omitted': len(value) - 200})
+            return items
         if not isinstance(value, dict):
             return value[:16384] if isinstance(value, str) else value
         if set(value) == {'line', 'character'} and context_path:
-            return from_lsp_position((await self._read(context_path))['content'], value)
+            if context_path not in read_cache:
+                read_cache[context_path] = await self._read(context_path)
+            return from_lsp_position(read_cache[context_path]['content'], value)
         origin_path = context_path
         output = {}
         uri = value.get('uri', value.get('targetUri'))
@@ -349,15 +370,17 @@ class LspManager:
             range_path = origin_path if key == 'originSelectionRange' else context_path
             if key == 'fromRanges' and isinstance(value.get('from'), dict):
                 range_path = uri_path(value['from'].get('uri', ''))
-                output[key] = await self._normalize(item, range_path, depth=depth + 1)
+                output[key] = await self._normalize(item, range_path, depth=depth + 1, _read_cache=read_cache)
                 continue
             if key in ('range', 'selectionRange', 'targetRange', 'targetSelectionRange', 'originSelectionRange') and isinstance(item, dict) and range_path:
-                document = await self._read(range_path)
+                if range_path not in read_cache:
+                    read_cache[range_path] = await self._read(range_path)
+                document = read_cache[range_path]
                 output[key] = {'start': from_lsp_position(document['content'], item['start']), 'end': from_lsp_position(document['content'], item['end'])}
             elif key == 'data':
                 continue  # Server-private opaque data never leaks into model arguments.
             else:
-                output[key] = await self._normalize(item, context_path, depth=depth + 1)
+                output[key] = await self._normalize(item, context_path, depth=depth + 1, _read_cache=read_cache)
         return output
 
     async def _resolve_action(self, action_id: str, snapshot: dict) -> dict:

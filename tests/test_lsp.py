@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import ClassVar
 
 import pytest
 from conftest import real_docker
@@ -323,6 +324,70 @@ async def test_protocol_cancellation_cleans_pending_and_sends_cancel():
         await client.close()
 
 
+async def test_protocol_cancel_notification_failure_preserves_cancellation():
+    from repopilot.execution.lsp.protocol import JsonRpcClient
+
+    class SecondDrainFailureWriter(ControlledWriter):
+        def __init__(self):
+            super().__init__()
+            self.drains = 0
+
+        async def drain(self):
+            self.drains += 1
+            if self.drains == 2:
+                raise BrokenPipeError('cancel notification pipe closed')
+
+    reader, writer = asyncio.StreamReader(), SecondDrainFailureWriter()
+    client = JsonRpcClient(reader, writer)
+    try:
+        pending = asyncio.create_task(client.request('slow', {}))
+        request = await writer.messages.get()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        cancel = await writer.messages.get()
+        assert cancel['method'] == '$/cancelRequest'
+        assert cancel['params']['id'] == request['id']
+        assert writer.drains == 2
+        assert client._pending == {}
+    finally:
+        await client.close()
+
+
+async def test_manager_close_failure_preserves_cancellation_and_cleans_workspace(monkeypatch):
+    from repopilot.execution.lsp import LspManager
+    from repopilot.execution.lsp.protocol import ProtocolError
+
+    class Workspace:
+        def __init__(self):
+            self.cleanup_calls = 0
+
+        async def cleanup(self):
+            self.cleanup_calls += 1
+
+    class BrokenSession:
+        async def close(self):
+            raise ProtocolError('shutdown failed')
+
+    workspace = Workspace()
+    manager = LspManager(workspace)
+    manager.sessions['broken'] = BrokenSession()
+    entered = asyncio.Event()
+
+    async def pending_execute(name, arguments):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(manager, '_execute', pending_execute)
+    pending = asyncio.create_task(manager.execute('hover', {}))
+    await entered.wait()
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert workspace.cleanup_calls == 1
+    assert manager.sessions == {}
+
+
 @pytest.mark.parametrize('invalid', [
     {'result': 1, 'error': {'code': -1, 'message': 'both'}},
     {},
@@ -592,6 +657,111 @@ def test_monorepo_routing_chooses_innermost_manifest_for_document_language():
     assert manager._project(projects, 'apps/web/api/client.ts') == projects[2]
     assert manager._project(projects, 'apps/web-other/index.ts') == projects[1]
     assert manager._project(projects, 'library.py') == projects[0]
+
+
+@pytest.mark.parametrize('name', ['workspace_symbols', 'references'])
+@pytest.mark.parametrize('count,omitted', [(200, 0), (201, 1)])
+async def test_symbol_and_reference_truncation_is_explicit(monkeypatch, name, count, omitted):
+    from repopilot.execution.lsp import LspManager
+
+    project = {'root': '.', 'language': 'python', 'ready': True}
+    point = {'line': 0, 'character': 2}
+    source_range = {'start': point, 'end': point}
+    if name == 'workspace_symbols':
+        server_result = [{'name': f'symbol-{index}', 'kind': 12} for index in range(count)]
+        arguments = {'path': '.', 'query': 'symbol'}
+        method = 'workspace/symbol'
+    else:
+        server_result = [
+            {'uri': 'file:///workspace/file.py', 'range': source_range}
+            for _ in range(count)
+        ]
+        arguments = {'path': 'file.py', 'line': 1, 'column': 1}
+        method = 'textDocument/references'
+
+    class Workspace:
+        async def environment_info(self):
+            return {'projects': [project]}
+
+    class Client:
+        async def request(self, requested_method, params):
+            assert requested_method == method
+            return server_result
+
+    class Session:
+        bridge = None
+        bridge_failure = None
+        capabilities: ClassVar[dict[str, bool]] = {
+            'workspaceSymbolProvider': True,
+            'referencesProvider': True,
+        }
+
+        def __init__(self):
+            self.client = Client()
+
+        async def sync(self, path, value):
+            return {'uri': 'file:///workspace/file.py', 'content': value['content']}
+
+    manager = LspManager(Workspace())
+    session = Session()
+
+    async def get_session(selected_project, **kwargs):
+        assert selected_project == project
+        return session
+
+    async def sync_sessions():
+        return {'file.py': 'digest'}
+
+    async def read_document(path):
+        return {'content': '😀\n', 'sha256': 'digest'}
+
+    monkeypatch.setattr(manager, '_session', get_session)
+    monkeypatch.setattr(manager, '_sync', sync_sessions)
+    monkeypatch.setattr(manager, '_read', read_document)
+    result = await manager.execute(name, arguments)
+    assert result['status'] == 'ok', result
+    assert result['truncated'] is bool(omitted)
+    assert result.get('omitted', 0) == omitted
+    assert len(result['data']) == 200 + omitted
+    if omitted:
+        assert result['data'][-1] == {'omitted': omitted}
+
+
+async def test_normalize_reuses_path_reads_only_within_one_snapshot_call(monkeypatch):
+    from repopilot.execution.lsp import LspManager
+
+    manager = LspManager(None)
+    document = {'content': '😀\n', 'sha256': 'first'}
+    reads = []
+
+    async def read_document(path):
+        reads.append((path, document['sha256']))
+        return document.copy()
+
+    monkeypatch.setattr(manager, '_read', read_document)
+    point = {'line': 0, 'character': 2}
+    source_range = {'start': point, 'end': point}
+    value = [
+        {'uri': 'file:///workspace/file.py', 'range': source_range},
+        {'uri': 'file:///workspace/file.py', 'range': source_range},
+        {
+            'targetUri': 'file:///workspace/file.py',
+            'targetRange': source_range,
+            'targetSelectionRange': source_range,
+        },
+        {'name': 'symbol', 'range': source_range, 'selectionRange': source_range},
+    ]
+    first = await manager._normalize(value, 'file.py')
+    assert reads == [('file.py', 'first')]
+    assert first[0]['range']['start'] == {'line': 1, 'column': 2}
+    assert first[2]['targetRange']['start'] == {'line': 1, 'column': 2}
+    assert first[3]['selectionRange']['start'] == {'line': 1, 'column': 2}
+
+    document = {'content': 'ab\n', 'sha256': 'second'}
+    second = await manager._normalize(value, 'file.py')
+    assert reads == [('file.py', 'first'), ('file.py', 'second')]
+    assert second[0]['range']['start'] == {'line': 1, 'column': 3}
+    assert second[2]['targetSelectionRange']['start'] == {'line': 1, 'column': 3}
 
 
 async def test_protocol_server_error_is_not_empty_success():

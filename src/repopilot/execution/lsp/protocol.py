@@ -58,7 +58,15 @@ class JsonRpcClient:
         try:
             await self._send({'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params})
             return await asyncio.wait_for(asyncio.shield(future), timeout)
-        except (TimeoutError, asyncio.CancelledError):
+        except asyncio.CancelledError as cancellation:
+            if not self.closed:
+                try:
+                    await asyncio.shield(self.notify('$/cancelRequest', {'id': request_id}))
+                # No transport failure may replace the original cancellation.
+                except Exception:  # noqa: BLE001
+                    cancellation.add_note('JSONRPC cancellation notification failed')
+            raise
+        except TimeoutError:
             if not self.closed:
                 await asyncio.shield(self.notify('$/cancelRequest', {'id': request_id}))
             raise
