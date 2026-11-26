@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import io
 import json
 import os
 import shutil
 from collections import deque
+from pathlib import Path
 from typing import ClassVar
 from uuid import uuid4
 
@@ -14,9 +16,11 @@ import httpx
 import pytest
 from conftest import real_docker
 from factories import make_source
+from test_workspace import PRIVATE_KEY as KEY_MATERIAL
 from test_workspace import TOKEN as GITHUB_TOKEN
 from test_workspace import command
 
+from repopilot.domain.secrets import patch_contains_secrets
 from repopilot.domain.tasks import GoalContent
 from repopilot.execution import container_helper
 from repopilot.execution import engine as engine_module
@@ -29,6 +33,9 @@ from repopilot.execution.workspace import CommandResult, ToolError, Workspace, W
 from repopilot.persistence.settings import StoredModelSettings
 
 MODEL_TOKEN = 'execution-provider-secret-not-for-model-input'
+MULTILINE_PRIVATE_KEY = (
+    'test-private-key-header\n' + KEY_MATERIAL + '\n' + 'test-private-key-footer\n'
+)
 CHECK = "python -c 'from calc import add; assert add(2, 3) == 5'"
 GOAL = GoalContent(
     summary='Repair addition in calc.py', scope=['calc.py'], non_goals=['Dependency changes'],
@@ -451,6 +458,59 @@ async def test_visible_text_only_and_known_secrets_redacted(workspace_fixture):
         assert len(json.dumps(payload, ensure_ascii=False).encode()) <= 32 * 1024
 
 
+def test_patch_detection_reconstructs_only_complete_credentials_per_hunk_version():
+    for marker in ('+', '-', ' '):
+        patch = ('diff --git a/key b/key\n@@ -1,3 +1,3 @@\n'
+                 + ''.join(marker + line for line in MULTILINE_PRIVATE_KEY.splitlines(keepends=True)))
+        assert patch_contains_secrets(patch, (MULTILINE_PRIVATE_KEY,))
+
+    header, body, footer = MULTILINE_PRIVATE_KEY.splitlines(keepends=True)
+    mixed_versions = (
+        'diff --git a/source b/source\n@@ -1,2 +1,1 @@\n'
+        + '-' + header + '-' + body + '+' + footer
+    )
+    assert not patch_contains_secrets(mixed_versions, (MULTILINE_PRIVATE_KEY,))
+    separate_hunks = (
+        'diff --git a/source b/source\n@@ -0,0 +1,2 @@\n'
+        + '+' + header + '+' + body
+        + '@@ -10,0 +11,1 @@\n+' + footer
+    )
+    assert not patch_contains_secrets(separate_hunks, (MULTILINE_PRIVATE_KEY,))
+    key_fragment = 'diff --git a/key b/key\n@@ -0,0 +1 @@\n+' + header
+    assert not patch_contains_secrets(key_fragment, (MULTILINE_PRIVATE_KEY,))
+
+
+@pytest.mark.parametrize('secret,hunk', [
+    (MODEL_TOKEN, f'@@ -1 +1 @@\n-old\n+credential = "{MODEL_TOKEN}"\n'),
+    (GITHUB_TOKEN, f'@@ -1,2 +1,2 @@\n {GITHUB_TOKEN}\n-old\n+new\n'),
+], ids=['added-code', 'context-line'])
+async def test_single_line_patch_credentials_fail_without_redacted_rewrite(workspace_fixture, secret, hunk):
+    workspace_fixture.patch = 'diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n' + hunk
+    result, events = await run_engine(Provider([reply(content='Finished')]))
+    assert result.status == 'failed'
+    assert result.patch == ''
+    assert '控制面凭据' in result.report
+    assert secret not in result.report + json.dumps(events, ensure_ascii=False)
+
+
+async def test_multiline_private_key_added_to_patch_is_rejected_not_returned(workspace_fixture):
+    workspace_fixture.patch = (
+        'diff --git a/key.txt b/key.txt\n--- /dev/null\n+++ b/key.txt\n@@ -0,0 +1,3 @@\n'
+        + ''.join('+' + line for line in MULTILINE_PRIVATE_KEY.splitlines(keepends=True))
+    )
+    result, events = await run_engine(
+        Provider([reply(content='Finished')]),
+        github_credentials=GitHubGitCredentials(api_token=GITHUB_TOKEN, private_key=MULTILINE_PRIVATE_KEY),
+    )
+    saved = result.report + result.patch + json.dumps(events, ensure_ascii=False)
+    assert result.status == 'failed' and result.patch == ''
+    assert '控制面凭据' in result.report
+    assert KEY_MATERIAL not in saved
+    artifact = next(payload for kind, payload in events if kind == 'artifact')
+    assert artifact['patch_bytes'] == 0 and artifact['captured'] is False
+    assert artifact['has_changes'] is False
+
+
 async def test_no_diff_completion_explicitly_reports_no_changes(workspace_fixture):
     workspace_fixture.patch = ''
     result, _ = await run_engine(Provider([reply(content='Already correct')]))
@@ -844,6 +904,96 @@ async def test_existing_file_write_and_ambiguous_edit_do_not_destroy_source(tmp_
             'old_text': 'old', 'new_text': 'new',
         })
     assert target.read_text() == 'old old\n'
+
+
+@pytest.mark.parametrize('failure', ['write', 'flush', 'close'])
+def test_write_file_io_failures_leave_no_target_or_temporary_file(tmp_path, monkeypatch, failure):
+    root = tmp_path / 'workspace'
+    root.mkdir()
+    monkeypatch.setattr(container_helper, 'ROOT', root)
+    target = root / 'new.txt'
+    real_path_open = Path.open
+    real_fdopen = os.fdopen
+
+    class FailingStream:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            try:
+                if failure == 'flush' and exc_type is None:
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                self.stream.close()
+                if failure == 'close' and exc_type is None:
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            finally:
+                self.stream.close()
+            return False
+
+        def write(self, data):
+            if failure == 'write':
+                self.stream.write(data[:1])
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return self.stream.write(data)
+
+        def fileno(self):
+            return self.stream.fileno()
+
+    def path_open(self, mode='r', *args, **kwargs):
+        stream = real_path_open(self, mode, *args, **kwargs)
+        return FailingStream(stream) if mode == 'xb' else stream
+
+    def fdopen(fd, mode='r', *args, **kwargs):
+        return FailingStream(real_fdopen(fd, mode, *args, **kwargs))
+
+    # Path.open covers the old implementation; os.fdopen drives the atomic one.
+    monkeypatch.setattr(Path, 'open', path_open)
+    monkeypatch.setattr(container_helper.os, 'fdopen', fdopen)
+    with pytest.raises(OSError) as error:
+        container_helper.execute('write_file', {'path': 'new.txt', 'content': 'complete contents\n'})
+    assert error.value.errno == errno.ENOSPC
+    assert not target.exists()
+    assert list(root.iterdir()) == []
+
+
+def test_write_file_never_overwrites_target_created_during_write(tmp_path, monkeypatch):
+    root = tmp_path / 'workspace'
+    root.mkdir()
+    monkeypatch.setattr(container_helper, 'ROOT', root)
+    target = root / 'raced.txt'
+    real_fdopen = os.fdopen
+
+    class RacingStream:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+
+        def __exit__(self, *exc_info):
+            self.stream.close()
+            target.write_text('concurrent creator\n')
+            return False
+
+        def write(self, data):
+            return self.stream.write(data)
+
+        def fileno(self):
+            return self.stream.fileno()
+
+    monkeypatch.setattr(
+        container_helper.os, 'fdopen',
+        lambda fd, mode='r', *args, **kwargs: RacingStream(real_fdopen(fd, mode, *args, **kwargs)),
+    )
+    with pytest.raises(FileExistsError):
+        container_helper.execute('write_file', {'path': 'raced.txt', 'content': 'must not overwrite\n'})
+    assert target.read_text() == 'concurrent creator\n'
+    assert not list(root.glob('.repopilot-write-*'))
 
 
 async def test_links_and_binary_reads_cannot_expose_outside_data(tmp_path, monkeypatch):

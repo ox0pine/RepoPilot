@@ -322,6 +322,27 @@ async def test_patch_applies_binary_new_deleted_mode_and_tracked_ignored_files(t
     assert str(final) not in patch
 
 
+async def test_patch_uses_nested_baseline_ignores_but_never_final_rules(tmp_path):
+    baseline, final = tmp_path / 'baseline', tmp_path / 'final'
+    (baseline / 'nested').mkdir(parents=True)
+    (baseline / 'nested/.gitignore').write_text('*.secret\n')
+    shutil.copytree(baseline, final)
+    (final / 'nested/ignored.secret').write_text('baseline rule must exclude this\n')
+    (final / 'nested/visible.py').write_text('visible = True\n')
+    # If final rules were consulted, the first would unignore the secret and the
+    # second would hide a legitimate new source file.
+    (final / 'nested/.gitignore').write_text('!ignored.secret\n*.py\n')
+    (final / 'added').mkdir()
+    (final / 'added/.gitignore').write_text('*.py\n')
+    (final / 'added/visible.py').write_text('also_visible = True\n')
+
+    patch = await generate_patch(baseline, final)
+    assert 'b/nested/ignored.secret' not in patch
+    assert 'b/nested/visible.py' in patch
+    assert 'b/added/visible.py' in patch
+    assert 'b/nested/.gitignore' in patch and 'b/added/.gitignore' in patch
+
+
 async def test_patch_limit_never_returns_truncated_applicable_patch(tmp_path, monkeypatch):
     baseline, final = tmp_path / 'baseline', tmp_path / 'final'
     baseline.mkdir()

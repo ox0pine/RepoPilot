@@ -463,6 +463,36 @@ async def test_execution_evidence_redacts_credentials_and_preserves_patch(databa
     assert restored.model_dump() == ended.model_dump()
 
 
+async def test_finish_rejects_multiline_private_key_in_added_patch_lines(database):
+    runs = RunRepository(database)
+    task = await approved_task(database)
+    run = await runs.create(task.id, make_request(task))
+    claimed = await runs.claim()
+    private_key = (
+        'test-private-key-header\n'
+        'repository-fixture-key-material\n'
+        'test-private-key-footer\n'
+    )
+    patch = (
+        'diff --git a/key.txt b/key.txt\n--- /dev/null\n+++ b/key.txt\n@@ -0,0 +1,3 @@\n'
+        + ''.join('+' + line for line in private_key.splitlines(keepends=True))
+    )
+    ended = await runs.finish(
+        run.id, claimed.worker_token, status='completed', report='Safe report', patch=patch,
+        cleanup_confirmed=True, secrets=(private_key,),
+    )
+    assert ended.status == 'failed' and ended.patch == ''
+    assert ended.error and '控制面凭据' in ended.error
+    assert 'repository-fixture-key-material' not in ended.model_dump_json()
+    async with database.session() as session:
+        row = await session.get(RunRow, run.id)
+        assert row.status == 'failed' and row.patch == ''
+        persisted = (await session.execute(
+            text('SELECT row_to_json(value)::text FROM runs AS value')
+        )).scalars().all()
+        assert 'repository-fixture-key-material' not in '\n'.join(persisted)
+
+
 @pytest.mark.parametrize('field,limit', [('report', 64 * 1024), ('patch', 8 * 1024 * 1024)])
 async def test_oversized_results_fail_without_publishing_partial_patch(database, field, limit):
     runs = RunRepository(database)

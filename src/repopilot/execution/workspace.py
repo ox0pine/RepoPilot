@@ -192,8 +192,11 @@ async def generate_patch(baseline: Path, final: Path) -> str:
         candidates = [p.relative_to(after).as_posix() for p in after.rglob('*') if p.is_file() and p.relative_to(after).as_posix() not in tracked]
         ignore = root / 'ignore'
         ignore.mkdir()
-        if (before / '.gitignore').is_file():
-            shutil.copyfile(before / '.gitignore', ignore / '.gitignore')
+        for rules in before.rglob('.gitignore'):
+            if rules.is_file():
+                destination = ignore / rules.relative_to(before)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(rules, destination)
         env = base_git_environment(root)
         rc, _, _ = await _process(['git', 'init', '--quiet', str(ignore)], env=env)
         if rc:

@@ -45,7 +45,7 @@ from repopilot.domain.runs import (
     RunProgress,
     RunSummary,
 )
-from repopilot.domain.secrets import redact_secrets, secret_values
+from repopilot.domain.secrets import patch_contains_secrets, redact_secrets, secret_values
 from repopilot.domain.settings import normalize_base_url
 from repopilot.domain.tasks import GoalContent, SourceSnapshot, TaskError
 from repopilot.persistence.database import Base, Database, TaskGoalRow, TaskRow
@@ -413,6 +413,8 @@ class RunRepository:
                 report = '执行报告超过保存上限，未保存完整报告'
             if _json_size(stored_checks) > MAX_CHECKS_BYTES:
                 stored_checks = []
+        if patch_contains_secrets(patch, known):
+            status, error, patch = 'failed', '成果包含控制面凭据，已拒绝保存 Patch', ''
         if error is not None and len(error.encode('utf-8')) > MAX_REPORT_BYTES:
             error = '执行失败，错误信息超过保存上限'
         async with self._transaction() as session:

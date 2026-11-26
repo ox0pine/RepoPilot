@@ -13,7 +13,7 @@ import httpx
 
 from repopilot.domain.limits import MAX_EVENT_BYTES, MAX_EVENTS, MAX_PATCH_BYTES, MAX_REPORT_BYTES
 from repopilot.domain.runs import RunCheck, RunStatus
-from repopilot.domain.secrets import redact_secrets, secret_values
+from repopilot.domain.secrets import patch_contains_secrets, redact_secrets, secret_values
 from repopilot.domain.tasks import GoalContent, SourceSnapshot
 from repopilot.execution.context import ExecutionContext
 from repopilot.execution.git import GitAuthStrategy, GitHubGitCredentials
@@ -148,9 +148,10 @@ class ExecutionEngine:
         # Freeze the configuration supplied by the worker for this run.
         model = model.model_copy(deep=True)
         github_credentials = copy.deepcopy(github_credentials)
-        redact = functools.partial(redact_secrets, secrets=secret_values((
+        known_secrets = secret_values((
             model.api_key, github_credentials.api_token, github_credentials.private_key,
-        )))
+        ))
+        redact = functools.partial(redact_secrets, secrets=known_secrets)
         client = ModelClient(transport=self.model_transport)
         dispatcher = ToolDispatcher(workspace)
         checks: list[RunCheck] = []
@@ -324,10 +325,9 @@ class ExecutionEngine:
                     status = 'failed'
             if captured and not patch:
                 report = '未产生代码差异。\n' + report
-            patch = redact(patch)
-            if len(patch.encode()) > MAX_PATCH_BYTES:
+            if patch_contains_secrets(patch, known_secrets):
                 patch, captured, status = '', False, 'failed'
-                report = '成果超过保存上限，未生成完整Patch\n' + report
+                report = '成果包含控制面凭据，已拒绝保存和返回 Patch。\n' + report
             report, _ = _clip(redact(report), MAX_REPORT_BYTES)
             if not sink_failed:
                 try:

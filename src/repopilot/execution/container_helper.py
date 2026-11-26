@@ -485,8 +485,18 @@ def execute(name: str, args: dict) -> dict:
         result = args['content'].encode('utf-8')
         if len(result) > MAX_FILE:
             raise ValueError('File exceeds 1 MiB')
-        with target.open('xb') as stream:
-            stream.write(result)
+        # Publish only a fully closed file. A hard link gives atomic creation
+        # with no-overwrite semantics, unlike os.replace().
+        import tempfile
+        fd, temporary = tempfile.mkstemp(prefix='.repopilot-write-', dir=target.parent)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(result)
+                os.fchmod(stream.fileno(), 0o644)
+            os.link(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
         return {'sha256': hashlib.sha256(result).hexdigest()}
     raise ValueError('Unknown workspace tool')
 
