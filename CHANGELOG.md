@@ -6,6 +6,18 @@
 
 ## 未发布
 
+### 租约恢复、成果安全与状态一致性修复
+
+- Worker 启动后每 5 秒继续扫描后来过期的 Run，快速重启或其他 Worker 长期存活不再漏掉恢复；仍复用行锁复核、token 轮换、65 秒两阶段容器清理，清理未确认前不写终态。
+- Goal 生成每 30 秒按 `generation_id` 条件续租 90 秒，活跃 SSE 不再被固定 deadline 错杀；续租失败会取消模型请求，进程崩溃仍由原回收器终结。API 同时回收过期交付为可人工核对的失败，不自动重试 push；交付创建统一按 Task→Run→Delivery 加锁，活跃交付禁止归档和删除。
+- LSP 取消通知或会话清理失败不再吞掉 `CancelledError`；符号、引用及归一化列表在 200 项边界显式返回 `truncated`/`omitted`，同一次结果归一化复用按路径读取，下一快照重新读取。
+- 控制面子进程在 leader 退出后仍清理原进程组，任务取消、drain 和最终 wait 都有独立清理期限；环境命令在 leader 退出后继续受原 deadline/8 MiB 限制并处理非阻塞 EAGAIN。模型列表改为分片流式读取，解压后累计最多 256 KiB，超限停止后续块且不泄漏上游错误文本。
+- Patch 检测完整控制面凭据时直接失败并清空成果；多行凭据按 unified diff hunk 的旧/新版本重建检测，不再保存整串替换后的可交付 Patch，持久层增加同样的拒绝式防御。基线所有嵌套 `.gitignore` 参与新文件过滤，final 新规则不影响过滤；`write_file` 改为临时文件关闭后通过硬链接原子新建，写/关闭/发布失败不留下部分文件或覆盖竞态文件。
+- 前端读写请求取消域分离，刷新/筛选不再中止归档和删除，写后始终按 session 对账并可靠释放操作锁；分页轮询保留后续页，并按已加载活跃 ID 更新生成、Run 与交付状态。RunPanel 只在 Run ID/Patch 实际变化时重置展示，事件更新不折叠详情或重复解析 Patch。
+- Compose 现在实际传递 `EXECUTION_BASELINE_TIMEOUT` 与 `EXECUTION_FINAL_TIMEOUT`，不再静默使用默认 180/300 秒。
+
+验证：独立临时 PostgreSQL/Redis 上完整后端 **709 passed, 55 skipped**（当前用户无 Docker socket 权限，未启用真实 Docker 场景），保留一条既有 SSH DSA 弃用警告；前端 **30 passed**，`vue-tsc --noEmit` 与 Vite 生产构建通过；全仓 Ruff 通过；Compose 用非默认 231/232 秒确认 API/Worker 均收到配置。真实 Chromium 配合受控 API 响应确认交付中归档/删除禁用，并在连续两次增量 progress 后保持事件和 Patch 展开，控制台无错误；未连接真实 GitHub、模型提供方或 Docker 执行链路。临时服务、数据库文件及 Conda 环境验证后均已删除。
+
 ### Agent 效能、实时工作台与长期演进
 
 - 容器搜索改用有界 `rg --fixed-strings --json`，显式排除依赖/VCS目录并安全截断长行；新增 `list_files`/`delete_file`，删除仍需文件 hash。普通工具复用长驻 Helper，避免反复 `docker exec` 和 LSP 冷启动。uv/npm 使用按仓库 URL 隔离的 named volumes，不挂宿主目录、不跨仓库共享。

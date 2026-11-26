@@ -12,7 +12,7 @@ uv/npm 缓存使用按规范仓库 URL 的 SHA-256 隔离的 Docker named volume
 
 ## 语义工具与文件一致性
 
-Agent 可调用 `lsp_status`、`lsp_diagnostics`、`lsp_hover`、定义/类型定义/实现/引用、文档/工作区符号、调用层级、重命名、代码操作和格式化。返回 `unsupported`、`not_ready` 或 `error` 时不视作“没有问题”。工具位置使用从 1 开始的行与 Unicode 字符列，内部转换 LSP 位置编码。
+Agent 可调用 `lsp_status`、`lsp_diagnostics`、`lsp_hover`、定义/类型定义/实现/引用、文档/工作区符号、调用层级、重命名、代码操作和格式化。返回 `unsupported`、`not_ready` 或 `error` 时不视作“没有问题”。列表结果最多保留 200 项，截断时显式返回 `truncated`/`omitted`，不能把不完整引用当成全量分析。工具位置使用从 1 开始的行与 Unicode 字符列，内部转换 LSP 位置编码；同一次结果归一化共享按路径读取，后续快照会重新读取。
 
 重命名、代码操作和格式化先返回不可伪造的修改计划 ID；`apply_workspace_edit` 校验文件 hash/版本、路径和修改冲突后应用，过期计划拒绝。不能通过工具提交任意 JSON-RPC 或执行任意语言服务器命令。TypeScript 导入绑定重命名可能只修改本文件别名；跨文件修改应选择真实声明。
 

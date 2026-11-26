@@ -12,9 +12,11 @@ docker compose down
 
 数据库启动时按 `persistence/migrations/` 的有序 SQL 文件升级，并在 `schema_migrations` 记录版本；初始化事务使用 advisory lock，失败整体回滚。没有历史表的完整 0001 旧库会被标记 baseline 后继续后续迁移，部分或不认识的 schema 会拒绝启动。新增字段只能追加迁移，不能修改已发布 SQL 或清库。来源快照必须含源码上下文；GitHub 密钥只支持完整、匹配的 Ed25519/OpenSSH 格式。普通重启不是清库。
 
-API 每 5 秒回收一次过期的 Goal 生成租约（`status = 'generating'` 且 `generation_deadline` 已过），把任务置为 `generation_failed` 并递增 revision。读取接口不再写库，因此该状态最多滞后约 5 秒；不要据此认为任务仍在生成。
+API 每 5 秒回收过期租约。Goal 生成每 30 秒按当前 `generation_id` 条件续租 90 秒；活跃的正常流式请求不会因固定 deadline 被错杀，续租失败会取消模型调用，进程崩溃后则由回收器置为 `generation_failed`。读取接口不写库，因此状态最多滞后约 5 秒。
 
-Worker 以 `FOR UPDATE SKIP LOCKED` 原子领取不同 Run，`WORKER_CONCURRENCY` 默认提供 2 个槽位；每个运行记录有 30 秒租约并每 2 秒续约，Worker token 继续 fence 事件与终态写入。多个 Worker 可以共存，但宿主与 Compose 同时运行会共享同一队列和资源，应明确控制容量。Compose Worker 自动重启；顶部状态使用心跳，超过 6 秒未更新即显示离线。
+过期 `delivering` 交付由同一回收循环置为 `failed`，提示结果未知并允许人工重试核对同一分支，不会自动重新 push。任务存在活跃交付时不能归档或删除。交付回收与生成回收的单次失败分别记录 warning，不影响后续扫描。
+
+Worker 以 `FOR UPDATE SKIP LOCKED` 原子领取不同 Run，`WORKER_CONCURRENCY` 默认提供 2 个槽位；每个运行记录有 30 秒租约并每 2 秒续约，Worker token 继续 fence 事件与终态写入。多个 Worker 可以共存，但宿主与 Compose 同时运行会共享同一队列和资源，应明确控制容量。Compose Worker 自动重启；顶部状态使用心跳，超过 6 秒未更新即显示离线。Worker 启动及此后每 5 秒都会扫描后来过期的 Run，快速重启或其他 Worker 长期存活不会再漏掉恢复。
 
 Redis 只缓存模型列表：运行中缓存读取失败会请求提供方，写入失败不丢弃已获取列表；提供方失败不会回退到过期结果。API 启动时仍要求 Redis 可连接。
 
@@ -33,7 +35,7 @@ docker compose logs --tail=100 api worker
 docker compose up -d worker
 ```
 
-不要为了让队列继续执行而重复提交 Run。启动恢复只接管租约已过期的 `running` Run，不触碰其他 Worker 的未过期任务。接管先轮换 token、清理一次，等待 65 秒让旧 Worker 的在途 Docker create/start 结束，再清理第二次；只有确认成功才写入 `interrupted`，否则保留 `running` 并停止领取。停止请求不会跳过已开始的恢复清理；Compose 的 `stop_grace_period` 为 180 秒。
+不要为了让队列继续执行而重复提交 Run。启动和周期恢复都只接管租约已过期的 `running` Run，不触碰其他 Worker 的未过期任务。接管先轮换 token、清理一次，等待 65 秒让旧 Worker 的在途 Docker create/start 结束，再清理第二次；只有确认成功才写入 `interrupted`，否则保留 `running` 并停止领取。停止请求不会跳过已开始的恢复清理；Compose 的 `stop_grace_period` 为 180 秒。
 
 ## 常见问题
 
