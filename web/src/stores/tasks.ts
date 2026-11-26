@@ -1,9 +1,9 @@
 import { reactive, watch } from 'vue'
 import {
-  archiveTask, deleteTask, getTaskStats, listTaskRepositories, listTasks, unarchiveTask,
+  archiveTask, deleteTask, getTask, getTaskStats, listTaskRepositories, listTasks, unarchiveTask,
   type TaskListOptions, type TaskStats, type TaskStatus, type TaskSummary,
 } from '../api/tasks'
-import { messageOf } from '../lib/errors'
+import { isUnknownOutcome, messageOf } from '../lib/errors'
 import { sessionToken, sessionVersion } from './session'
 
 export const taskStore = reactive({
@@ -23,18 +23,35 @@ export const taskStore = reactive({
 })
 
 const controllers = new Set<AbortController>()
+const readControllers = new Set<AbortController>()
 const autoGenerate = new Set<string>()
 let refreshSequence = 0
+let activeMutation: AbortController | null = null
 
 function abortRequests(): void {
   for (const controller of controllers) controller.abort()
   controllers.clear()
+  readControllers.clear()
 }
 
-function trackRequest(): AbortController {
+function abortReadRequests(): void {
+  for (const controller of readControllers) {
+    controller.abort()
+    controllers.delete(controller)
+  }
+  readControllers.clear()
+}
+
+function trackRequest(mutation = false): AbortController {
   const controller = new AbortController()
   controllers.add(controller)
+  if (!mutation) readControllers.add(controller)
   return controller
+}
+
+function releaseRequest(controller: AbortController): void {
+  controllers.delete(controller)
+  readControllers.delete(controller)
 }
 
 function isCurrent(version: number, sequence: number, controller: AbortController): boolean {
@@ -57,12 +74,21 @@ function stopPoll(): void {
   pollTimer = undefined
 }
 
-// Poll only visible work that can still change without a task-list action.
+function hasActiveTask(item: TaskSummary): boolean {
+  return item.status === 'generating'
+    || item.latest_run?.status === 'queued' || item.latest_run?.status === 'running'
+    || item.latest_run?.delivery_status === 'delivering'
+}
+
+function mergeTaskSummary(summary: TaskSummary): void {
+  const existing = taskStore.items.find(item => item.id === summary.id)
+  if (existing && summary.revision >= existing.revision) Object.assign(existing, summary)
+}
+
+// Poll only loaded work that can still change without a task-list action.
 function schedulePoll(): void {
   stopPoll()
-  const active = taskStore.items.some(item => item.status === 'generating'
-    || item.latest_run?.status === 'queued' || item.latest_run?.status === 'running'
-    || item.latest_run?.delivery_status === 'delivering')
+  const active = taskStore.items.some(hasActiveTask)
   if (!sessionToken.value || !active) return
   const version = sessionVersion()
   const sequence = refreshSequence
@@ -72,32 +98,48 @@ function schedulePoll(): void {
   }, POLL_INTERVAL)
 }
 
-// Merges the first page in place: no reordering, no paging, and it never aborts
-// another request, so a poll cannot clobber a manual refresh that is in flight.
+// Refresh the first page without reordering or truncating loaded cursor pages.
+// Active tasks outside that page are fetched by ID, rather than requesting every
+// historical page on every poll.
 async function pollTaskState(): Promise<void> {
   const version = sessionVersion()
   const sequence = refreshSequence
   const status = taskStore.filter
   const options = listOptions()
+  const activeIds = taskStore.items.filter(hasActiveTask).map(item => item.id)
   const listController = trackRequest()
   const statsController = trackRequest()
+  const covered = new Set<string>()
   await Promise.all([
     (async () => {
       try {
         const result = await listTasks(10, null, listController.signal, status, options)
         if (!isCurrent(version, sequence, listController)) return
         for (const item of result.items) {
-          const existing = taskStore.items.find(entry => entry.id === item.id)
-          if (existing && item.revision >= existing.revision) Object.assign(existing, item)
-        }
-        if (taskStore.filter !== null && taskStore.nextCursor === null) {
-          const matching = new Set(result.items.map(item => item.id))
-          taskStore.items = taskStore.items.filter(item => matching.has(item.id))
+          covered.add(item.id)
+          mergeTaskSummary(item)
         }
       } catch {
-        // A poll is best effort; the refresh button reports real errors.
+        // Active IDs are still fetched when the first-page request fails.
       } finally {
-        controllers.delete(listController)
+        releaseRequest(listController)
+      }
+      if (version !== sessionVersion() || sequence !== refreshSequence) return
+      await Promise.all(activeIds.filter(id => !covered.has(id)).map(async id => {
+        const controller = trackRequest()
+        try {
+          const result = await getTask(id, controller.signal)
+          if (isCurrent(version, sequence, controller)) mergeTaskSummary(result)
+        } catch {
+          // A poll is best effort; the refresh button reports real errors.
+        } finally {
+          releaseRequest(controller)
+        }
+      }))
+      // Status transitions can remove a row from a filtered view. Never use the
+      // first page as the complete membership set for already-loaded pages.
+      if (status !== null && version === sessionVersion() && sequence === refreshSequence) {
+        taskStore.items = taskStore.items.filter(item => item.status === status)
       }
     })(),
     (async () => {
@@ -107,7 +149,7 @@ async function pollTaskState(): Promise<void> {
       } catch {
         // Ignore; the next poll or a manual refresh will pick it up.
       } finally {
-        controllers.delete(statsController)
+        releaseRequest(statsController)
       }
     })(),
   ])
@@ -118,6 +160,7 @@ export function resetTasks(): void {
   refreshSequence += 1
   stopPoll()
   abortRequests()
+  activeMutation = null
   autoGenerate.clear()
   taskStore.items = []
   taskStore.nextCursor = null
@@ -147,7 +190,7 @@ export async function refreshTasks(): Promise<void> {
   const status = taskStore.filter
   const options = listOptions()
   stopPoll()
-  abortRequests()
+  abortReadRequests()
   taskStore.listLoading = true
   taskStore.moreLoading = false
   taskStore.listError = null
@@ -166,7 +209,7 @@ export async function refreshTasks(): Promise<void> {
       } catch (error) {
         if (isCurrent(version, sequence, listController)) taskStore.listError = messageOf(error)
       } finally {
-        controllers.delete(listController)
+        releaseRequest(listController)
         if (isCurrent(version, sequence, listController)) taskStore.listLoading = false
       }
     })(),
@@ -177,7 +220,7 @@ export async function refreshTasks(): Promise<void> {
       } catch {
         // 列表侧的 listError 已表达失败
       } finally {
-        controllers.delete(statsController)
+        releaseRequest(statsController)
       }
     })(),
     (async () => {
@@ -187,7 +230,7 @@ export async function refreshTasks(): Promise<void> {
       } catch {
         // Repository options are refreshed with the list; keep the current options on failure.
       } finally {
-        controllers.delete(repositoriesController)
+        releaseRequest(repositoriesController)
       }
     })(),
   ])
@@ -218,9 +261,10 @@ export async function loadMoreTasks(): Promise<void> {
   } catch (error) {
     if (isCurrent(version, sequence, controller)) taskStore.listError = messageOf(error)
   } finally {
-    controllers.delete(controller)
+    releaseRequest(controller)
     if (isCurrent(version, sequence, controller)) taskStore.moreLoading = false
   }
+  if (version === sessionVersion() && sequence === refreshSequence) schedulePoll()
 }
 
 export function setTaskFilter(status: TaskStatus | null): void {
@@ -259,24 +303,36 @@ export function clearTaskFilters(): void {
 async function mutateTask(task: TaskSummary, action: 'archive' | 'unarchive' | 'delete'): Promise<boolean> {
   if (!sessionToken.value || taskStore.mutationId) return false
   const version = sessionVersion()
-  const sequence = refreshSequence
-  const controller = trackRequest()
+  const controller = trackRequest(true)
+  activeMutation = controller
   taskStore.mutationId = task.id
   taskStore.mutationError = null
   let succeeded = false
+  let reconcile = false
   try {
     if (action === 'archive') await archiveTask(task.id, task.revision, controller.signal)
     else if (action === 'unarchive') await unarchiveTask(task.id, task.revision, controller.signal)
     else await deleteTask(task.id, task.revision, controller.signal)
-    if (!isCurrent(version, sequence, controller)) return false
+    if (activeMutation !== controller || version !== sessionVersion()) return false
     succeeded = true
+    reconcile = true
   } catch (error) {
-    if (isCurrent(version, sequence, controller)) taskStore.mutationError = messageOf(error)
+    if (activeMutation === controller && version === sessionVersion()) {
+      taskStore.mutationError = isUnknownOutcome(error)
+        ? '暂时无法确认操作结果，请先刷新任务列表，避免重复操作。'
+        : messageOf(error)
+      reconcile = true
+    }
   } finally {
-    controllers.delete(controller)
-    if (isCurrent(version, sequence, controller)) taskStore.mutationId = null
+    releaseRequest(controller)
+    if (activeMutation === controller) {
+      activeMutation = null
+      taskStore.mutationId = null
+    }
   }
-  if (succeeded && version === sessionVersion() && sequence === refreshSequence) await refreshTasks()
+  // A refresh may have advanced the list generation while this write was in
+  // flight. A settled write still needs its own same-session reconciliation.
+  if (reconcile && version === sessionVersion()) await refreshTasks()
   return succeeded
 }
 
@@ -294,8 +350,7 @@ export function setAutoGenerate(id: string): void {
 
 // Detail-page writes carry the new revision; the list must show it without a refetch.
 export function upsertTaskSummary(summary: TaskSummary): void {
-  const existing = taskStore.items.find(item => item.id === summary.id)
-  if (existing && summary.revision >= existing.revision) Object.assign(existing, summary)
+  mergeTaskSummary(summary)
 }
 
 export function consumeAutoGenerate(id: string): boolean {

@@ -40,6 +40,7 @@ const repositoryOptions = computed(() => {
 const hasFilters = computed(() => !!(taskStore.filter || taskStore.repository || taskStore.query))
 function hasActiveWork(task: TaskSummary): boolean {
   return task.status === 'generating' || task.latest_run?.status === 'queued' || task.latest_run?.status === 'running'
+    || task.latest_run?.delivery_status === 'delivering'
 }
 function confirmDelete(task: TaskSummary): void {
   if (!window.confirm(`确定永久删除任务“${task.title}”及其执行记录吗？此操作不可撤销。`)) return
@@ -118,13 +119,13 @@ function confirmDelete(task: TaskSummary): void {
             <NButton
               quaternary size="small" :loading="taskStore.mutationId === task.id"
               :disabled="!!taskStore.mutationId || hasActiveWork(task)"
-              :title="hasActiveWork(task) ? '目标生成或执行结束后才能变更任务' : undefined"
+              :title="hasActiveWork(task) ? '目标生成、执行或交付结束后才能变更任务' : undefined"
               @click="setTaskArchived(task, !taskStore.archived)"
             >{{ taskStore.archived ? '恢复' : '归档' }}</NButton>
             <NButton
               quaternary size="small" class="delete-action"
               :disabled="!!taskStore.mutationId || hasActiveWork(task)"
-              :title="hasActiveWork(task) ? '目标生成或执行结束后才能删除任务' : undefined"
+              :title="hasActiveWork(task) ? '目标生成、执行或交付结束后才能删除任务' : undefined"
               @click="confirmDelete(task)"
             >删除</NButton>
           </div>

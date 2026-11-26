@@ -1,13 +1,72 @@
+<script lang="ts">
+import { computed, ref, watch, type Ref } from 'vue'
+import type { RunDetail } from '../api/runs'
+import { nextDiffLineCount, parsePatch, visibleDiffHunks, type DiffFile } from '../lib/patch'
+import { buildRunTimeline } from '../lib/runProgress'
+
+export function createRunPresentation(detail: Ref<RunDetail | null>) {
+  const patch = computed(() => detail.value?.patch ?? '')
+  const diffFiles = computed(() => parsePatch(patch.value))
+  const diffStats = computed(() => diffFiles.value.reduce((total, file) => ({ add: total.add + file.add, del: total.del + file.del }), { add: 0, del: 0 }))
+  const timeline = computed(() => buildRunTimeline(detail.value?.events ?? [], detail.value?.status ?? 'queued'))
+  const expandedFiles = ref<Set<string>>(new Set())
+  const visibleLines = ref<Record<string, number>>({})
+  const expandedEventDetails = ref<Set<string>>(new Set())
+  const fileNavigationOpen = ref(false)
+
+  function isFileExpanded(key: string): boolean { return expandedFiles.value.has(key) }
+  function visibleHunks(file: DiffFile, key: string) {
+    return visibleDiffHunks(file, visibleLines.value[key] ?? Math.min(300, file.lineCount))
+  }
+  function toggleFile(key: string, lineCount: number): void {
+    const next = new Set(expandedFiles.value)
+    if (next.has(key)) next.delete(key)
+    else {
+      next.add(key)
+      if (visibleLines.value[key] === undefined) visibleLines.value = { ...visibleLines.value, [key]: Math.min(300, lineCount) }
+    }
+    expandedFiles.value = next
+  }
+  function showMoreLines(key: string, file: DiffFile): void {
+    visibleLines.value = { ...visibleLines.value, [key]: nextDiffLineCount(visibleLines.value[key] ?? 300, file.lineCount) }
+  }
+  function toggleEventDetails(key: string, event: Event): void {
+    const next = new Set(expandedEventDetails.value)
+    if ((event.target as HTMLDetailsElement).open) next.add(key)
+    else next.delete(key)
+    expandedEventDetails.value = next
+  }
+  function toggleFileNavigation(event: Event): void {
+    fileNavigationOpen.value = (event.target as HTMLDetailsElement).open
+  }
+  function resetPatchView(): void {
+    expandedFiles.value = new Set()
+    visibleLines.value = {}
+    expandedEventDetails.value = new Set()
+    fileNavigationOpen.value = false
+  }
+  // Multiple sources compare each value; replacing detail with identical id and
+  // patch must not collapse the review UI. The intermediate computed likewise
+  // shields the parser from detail replacements that only carry new events.
+  watch([() => detail.value?.id, () => detail.value?.patch], resetPatchView)
+
+  return {
+    diffFiles, diffStats, timeline, expandedFiles, visibleLines, expandedEventDetails,
+    fileNavigationOpen, isFileExpanded, visibleHunks, toggleFile, showMoreLines,
+    toggleEventDetails, toggleFileNavigation,
+  }
+}
+</script>
+
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount } from 'vue'
 import { NButton } from 'naive-ui'
-import { cancelRun, createDelivery, createRun, getRunDetail, getRunProgress, listRuns, type RunDetail, type RunProgress, type RunStatus, type RunSummary } from '../api/runs'
+import { cancelRun, createDelivery, createRun, getRunDetail, getRunProgress, listRuns, type RunProgress, type RunStatus, type RunSummary } from '../api/runs'
 import { sessionToken, sessionVersion } from '../stores/session'
 import { formatDateTime } from '../lib/time'
 import { isConflict, isUnknownOutcome, messageOf } from '../lib/errors'
 import { createRequestGate } from '../lib/liveRequest'
-import { nextDiffLineCount, parsePatch, visibleDiffHunks, type DiffFile } from '../lib/patch'
-import { applyRunProgress, boundedEventDetail, buildRunTimeline, formatDuration, isActiveRunStatus, lastRunEventId, mergeRunSummary } from '../lib/runProgress'
+import { applyRunProgress, boundedEventDetail, formatDuration, isActiveRunStatus, lastRunEventId, mergeRunSummary } from '../lib/runProgress'
 
 const props = defineProps<{ taskId: string; revision: number; goalVersion: number; approved: boolean }>()
 const emit = defineEmits<{ changed: []; active: [value: boolean] }>()
@@ -48,32 +107,14 @@ const environmentProjects = computed(() => {
 })
 const passedChecks = computed(() => detail.value?.checks.filter(entry => entry.exit_code === 0).length ?? 0)
 
-const diffFiles = computed(() => parsePatch(detail.value?.patch ?? ''))
-const diffStats = computed(() => diffFiles.value.reduce((total, file) => ({ add: total.add + file.add, del: total.del + file.del }), { add: 0, del: 0 }))
-const timeline = computed(() => buildRunTimeline(detail.value?.events ?? [], detail.value?.status ?? 'queued'))
-const expandedFiles = ref<Set<string>>(new Set())
-const visibleLines = ref<Record<string, number>>({})
-const expandedEventDetails = ref<Set<string>>(new Set())
-const fileNavigationOpen = ref(false)
+const {
+  diffFiles, diffStats, timeline, expandedFiles, visibleLines, expandedEventDetails,
+  fileNavigationOpen, isFileExpanded, visibleHunks, toggleFile, showMoreLines,
+  toggleEventDetails, toggleFileNavigation,
+} = createRunPresentation(detail)
 const progressCursors = new Map<string, number>()
 
 function fileKey(index: number): string { return `${selectedId.value}:${index}` }
-function isFileExpanded(key: string): boolean { return expandedFiles.value.has(key) }
-function visibleHunks(file: DiffFile, key: string) {
-  return visibleDiffHunks(file, visibleLines.value[key] ?? Math.min(300, file.lineCount))
-}
-function toggleFile(key: string, lineCount: number): void {
-  const next = new Set(expandedFiles.value)
-  if (next.has(key)) next.delete(key)
-  else {
-    next.add(key)
-    if (visibleLines.value[key] === undefined) visibleLines.value = { ...visibleLines.value, [key]: Math.min(300, lineCount) }
-  }
-  expandedFiles.value = next
-}
-function showMoreLines(key: string, file: DiffFile): void {
-  visibleLines.value = { ...visibleLines.value, [key]: nextDiffLineCount(visibleLines.value[key] ?? 300, file.lineCount) }
-}
 async function jumpToFile(index: number): Promise<void> {
   const key = fileKey(index)
   const file = diffFiles.value[index]
@@ -82,22 +123,6 @@ async function jumpToFile(index: number): Promise<void> {
   await nextTick()
   document.getElementById(`run-diff-${selectedId.value}-${index}`)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
 }
-function toggleEventDetails(key: string, event: Event): void {
-  const next = new Set(expandedEventDetails.value)
-  if ((event.target as HTMLDetailsElement).open) next.add(key)
-  else next.delete(key)
-  expandedEventDetails.value = next
-}
-function toggleFileNavigation(event: Event): void {
-  fileNavigationOpen.value = (event.target as HTMLDetailsElement).open
-}
-function resetPatchView(): void {
-  expandedFiles.value = new Set()
-  visibleLines.value = {}
-  expandedEventDetails.value = new Set()
-  fileNavigationOpen.value = false
-}
-watch(() => [detail.value?.id, detail.value?.patch] as const, resetPatchView)
 function formatTokens(value: number | null): string { return value === null ? '未知' : value.toLocaleString('zh-CN') }
 function checkTone(exitCode: number | null): string {
   return exitCode === null ? 'muted' : exitCode === 0 ? 'success' : 'danger'
