@@ -13,6 +13,9 @@ class OutputLimitExceeded(Exception):
     """A stream crossed the caller's byte budget; the process has been stopped."""
 
 
+_CLEANUP_TIMEOUT = 2
+
+
 async def run_command(
     args: list[str],
     *,
@@ -91,23 +94,67 @@ async def run_command(
                 await asyncio.gather(writer, return_exceptions=True)
         assert process.returncode is not None
         return process.returncode, output, error
-    except BaseException:
+    except BaseException as exc:
+        cleanup_failures: list[str] = []
+
+        def cleanup_failed(stage: str, error: BaseException) -> None:
+            cleanup_failures.append(f'{stage}: {type(error).__name__}: {error}')
+
         for task in tasks:
             task.cancel()
-        if process.returncode is None:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                # Already gone, or no longer signalable from this session.
-                pass
-        await asyncio.gather(*tasks, return_exceptions=True)
+        # The leader may already have exited while a same-group child still
+        # owns a pipe. Always signal the original group on the error path.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except (OSError, RuntimeError) as error:
+            cleanup_failed('could not signal process group', error)
+        try:
+            async with asyncio.timeout(_CLEANUP_TIMEOUT):
+                await asyncio.gather(*tasks, return_exceptions=True)
+        except (OSError, RuntimeError) as error:
+            cleanup_failed('could not finish task cancellation', error)
+
         # asyncio wakes Process.wait() only after every pipe disconnects. Keep
         # draining after cancellation, without retaining another byte, or a
         # killed writer can leave wait() pending forever (notably on macOS).
         streams = [process.stdout] if process.stderr is None else [process.stdout, process.stderr]
+
         async def drain(stream: asyncio.StreamReader) -> None:
             while await stream.read(65536):
                 pass
-        await asyncio.gather(*(drain(stream) for stream in streams), return_exceptions=True)
-        await process.wait()
+
+        try:
+            async with asyncio.timeout(_CLEANUP_TIMEOUT):
+                results = await asyncio.gather(*(drain(stream) for stream in streams), return_exceptions=True)
+            for result in results:
+                if isinstance(result, Exception):
+                    cleanup_failed('could not drain process output', result)
+        except (OSError, RuntimeError) as error:
+            cleanup_failed('output drain exceeded cleanup deadline', error)
+        finally:
+            # A writer which survived or could not be signalled must not keep
+            # the final wait alive. Closing the subprocess transport closes
+            # stdin/stdout/stderr without waiting for the peer.
+            transport = getattr(process, '_transport', None)
+            try:
+                if transport is not None:
+                    transport.close()
+                else:
+                    for stream in streams:
+                        pipe_transport = getattr(stream, '_transport', None)
+                        if pipe_transport is not None:
+                            pipe_transport.close()
+            except (OSError, RuntimeError) as error:
+                cleanup_failed('could not close process channels', error)
+        try:
+            async with asyncio.timeout(_CLEANUP_TIMEOUT):
+                await process.wait()
+        except (OSError, RuntimeError) as error:
+            cleanup_failed('final process wait exceeded cleanup deadline', error)
+        if process.returncode is None:
+            cleanup_failed('final process wait', RuntimeError('process exit was not confirmed'))
+        for failure in cleanup_failures:
+            exc.add_note(failure)
         raise

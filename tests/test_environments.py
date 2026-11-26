@@ -1,6 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import sys
+import threading
+import time
+from pathlib import Path
 
 import pytest
 from conftest import real_docker
@@ -23,6 +29,137 @@ def node_project(*, engines: dict | None = None, dependencies: dict | None = Non
     if manager is not None:
         result['packageManager'] = manager
     return json.dumps(result)
+
+
+def _background_command(pid_file: Path, child: str) -> list[str]:
+    leader = (
+        'import os,pathlib,subprocess,sys;'
+        'child=subprocess.Popen([sys.executable,"-c",sys.argv[2],str(os.getpid())]);'
+        'pathlib.Path(sys.argv[1]).write_text(f"{os.getpid()} {child.pid}")'
+    )
+    return [sys.executable, '-c', leader, str(pid_file), child]
+
+
+def _process_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        state = Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1][0]
+    except FileNotFoundError:
+        return not Path('/proc').exists()
+    return state != 'Z'
+
+
+def _assert_process_stopped(pid: int) -> None:
+    deadline = time.monotonic() + 2
+    while _process_running(pid) and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert not _process_running(pid), f'background process {pid} survived command cleanup'
+
+
+def _call_with_outer_timeout(environment, argv: list[str], cwd: Path, pid_file: Path):
+    outcome = []
+
+    def call() -> None:
+        try:
+            outcome.append((True, environment._environment_command(argv, cwd, False)))
+        except (OSError, ValueError) as exc:
+            outcome.append((False, exc))
+
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    thread.join(4)
+    completed = not thread.is_alive()
+    if not completed:
+        # The original final drain can remain readable forever. Kill its real
+        # process group so the failed regression cannot hang test teardown.
+        deadline = time.monotonic() + 1
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        if pid_file.exists():
+            leader = int(pid_file.read_text().split()[0])
+            try:
+                os.killpg(leader, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        thread.join(2)
+    assert completed, '_environment_command did not return within its cleanup bound'
+    succeeded, value = outcome[0]
+    if not succeeded:
+        raise value
+    return value
+
+
+def _cleanup_recorded_group(pid_file: Path) -> None:
+    if not pid_file.exists():
+        return
+    leader = int(pid_file.read_text().split()[0])
+    try:
+        os.killpg(leader, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def test_environment_command_reaps_idle_pipe_holder_without_blocking_success(tmp_path, monkeypatch):
+    from repopilot.execution import environment
+
+    monkeypatch.setattr(environment, '_ENVIRONMENT_COMMAND_TIMEOUT', .5, raising=False)
+    pid_file = tmp_path / 'idle.pids'
+    argv = _background_command(pid_file, 'import time; time.sleep(60)')
+    try:
+        result = _call_with_outer_timeout(environment, argv, tmp_path, pid_file)
+        assert result == (True, '')
+        child = int(pid_file.read_text().split()[1])
+        _assert_process_stopped(child)
+    finally:
+        _cleanup_recorded_group(pid_file)
+
+
+def test_environment_command_drains_post_leader_output_and_counts_it(tmp_path, monkeypatch):
+    from repopilot.execution import environment
+
+    monkeypatch.setattr(environment, '_ENVIRONMENT_COMMAND_TIMEOUT', 2, raising=False)
+    monkeypatch.setattr(environment, '_ENVIRONMENT_COMMAND_LIMIT', 32768, raising=False)
+    pid_file = tmp_path / 'output.pids'
+    child = (
+        'import os,sys,time\n'
+        'parent=int(sys.argv[1])\n'
+        'while os.getppid()==parent: time.sleep(.001)\n'
+        'while True: os.write(1,b"x"*65536)'
+    )
+    try:
+        with pytest.raises(ValueError, match='time/output bound'):
+            _call_with_outer_timeout(
+                environment, _background_command(pid_file, child), tmp_path, pid_file,
+            )
+        child_pid = int(pid_file.read_text().split()[1])
+        _assert_process_stopped(child_pid)
+    finally:
+        _cleanup_recorded_group(pid_file)
+
+
+def test_environment_command_returns_finite_background_output(tmp_path, monkeypatch):
+    from repopilot.execution import environment
+
+    monkeypatch.setattr(environment, '_ENVIRONMENT_COMMAND_TIMEOUT', 2, raising=False)
+    pid_file = tmp_path / 'finite.pids'
+    child = (
+        'import os,sys,time\n'
+        'parent=int(sys.argv[1])\n'
+        'while os.getppid()==parent: time.sleep(.001)\n'
+        'os.write(1,b"background-complete\\n")'
+    )
+    try:
+        result = _call_with_outer_timeout(
+            environment, _background_command(pid_file, child), tmp_path, pid_file,
+        )
+        assert result == (True, 'background-complete\n')
+        child_pid = int(pid_file.read_text().split()[1])
+        _assert_process_stopped(child_pid)
+    finally:
+        _cleanup_recorded_group(pid_file)
 
 
 def test_discovery_routes_nested_monorepo_projects_without_generated_directories(tmp_path):

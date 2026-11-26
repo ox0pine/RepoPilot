@@ -19,6 +19,8 @@ if 'IGNORED_DIRECTORIES' not in globals():  # control-plane import for discovery
 PACKAGE_MANAGERS = {'npm': '10.9.2', 'pnpm': '9.15.9', 'yarn': '1.22.22'}
 MAX_PROJECTS = 16
 ENV_ACTIONS: list[dict] = []
+_ENVIRONMENT_COMMAND_TIMEOUT = 240
+_ENVIRONMENT_COMMAND_LIMIT = 8 * 1024 * 1024
 
 
 def discover_projects(root: Path) -> list[dict]:
@@ -92,30 +94,63 @@ def _environment_command(argv: list[str], cwd: Path, network: bool) -> tuple[boo
     selector.register(proc.stdout, selectors.EVENT_READ)
     output = bytearray()
     total = 0
-    deadline = time.monotonic() + 240
+    deadline = time.monotonic() + _ENVIRONMENT_COMMAND_TIMEOUT
+    stream_open = True
     try:
-        while proc.poll() is None:
-            if time.monotonic() > deadline or total > 8 * 1024 * 1024:
+        while True:
+            returncode = proc.poll()
+            now = time.monotonic()
+            if returncode is None and now >= deadline:
                 raise ValueError('Automatic preparation exceeds command time/output bound')
-            for key, _ in selector.select(.05):
-                chunk = os.read(key.fd, 65536)
+            if returncode is not None and not stream_open:
+                break
+            if returncode is not None and now >= deadline:
+                # An idle inherited writer is not an installation failure, but
+                # a writer still producing output at the deadline must not
+                # bypass the time fence merely because the leader exited.
+                events = selector.select(0)
+                if not events:
+                    break
+                try:
+                    chunk = os.read(events[0][0].fd, 65536)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    break
+                raise ValueError('Automatic preparation exceeds command time/output bound')
+            remaining = max(0, deadline - now)
+            if not stream_open:
+                try:
+                    proc.wait(timeout=min(.05, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
+                continue
+            for key, _ in selector.select(min(.05, remaining)):
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except BlockingIOError:
+                    # select() and read() can race; an idle background writer
+                    # is not an installation failure.
+                    continue
+                if not chunk:
+                    selector.unregister(key.fd)
+                    stream_open = False
+                    break
                 total += len(chunk)
+                if total > _ENVIRONMENT_COMMAND_LIMIT:
+                    raise ValueError('Automatic preparation exceeds command time/output bound')
                 output.extend(chunk)
                 if len(output) > 8192:
                     del output[:-8192]
-        while chunk := os.read(proc.stdout.fileno(), 65536):
-            output.extend(chunk)
-            if len(output) > 8192:
-                del output[:-8192]
+        assert proc.returncode is not None
         return proc.returncode == 0, output.decode(errors='replace')
     finally:
-        if proc.poll() is None:
-            # start_new_session put only /bin/sh in our process group; a plain
-            # kill() would leave the real command running.
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+        # The leader can exit before its children. Signal the original group
+        # even then, including on the successful/drain-deadline path.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
         proc.wait()
         selector.close()
         proc.stdout.close()
