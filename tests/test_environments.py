@@ -47,7 +47,7 @@ def _process_running(pid: int) -> bool:
         return False
     try:
         state = Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1][0]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return not Path('/proc').exists()
     return state != 'Z'
 
