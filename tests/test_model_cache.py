@@ -18,6 +18,100 @@ from repopilot.integration.models import ModelProviderError
 from repopilot.persistence.settings import StoredModelSettings
 
 
+class ChunkedResponse(httpx.AsyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.consumed = 0
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            self.consumed += 1
+            yield chunk
+
+
+def mock_provider(monkeypatch, handler):
+    real_client = httpx.AsyncClient
+    client_options = {}
+
+    def client(**kwargs):
+        client_options.update(kwargs)
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(models_module.httpx, 'AsyncClient', client)
+    return client_options
+
+
+async def test_models_limit_accumulates_chunks_and_stops_reading(monkeypatch):
+    stream = ChunkedResponse([
+        b'{"data":[{"id":"model-a"}],"padding":"',
+        b'x' * models_module.MAX_MODELS_RESPONSE_BYTES,
+        b'"}',
+    ])
+    mock_provider(monkeypatch, lambda request: httpx.Response(200, stream=stream))
+
+    with pytest.raises(ModelProviderError) as caught:
+        await models_module.fetch_models('https://provider.invalid/v1', '')
+
+    assert str(caught.value) == 'The model provider returned an invalid response'
+    assert 'model-a' not in str(caught.value)
+    assert stream.consumed == 2
+
+
+async def test_models_response_exactly_at_limit_is_accepted(monkeypatch):
+    body = json.dumps({'data': [
+        {'id': 'model-z'}, {'id': 'model-a'}, {'id': 'model-z'},
+    ]}, separators=(',', ':')).encode()
+    body += b' ' * (models_module.MAX_MODELS_RESPONSE_BYTES - len(body))
+    stream = ChunkedResponse([body[:11], body[11:]])
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, stream=stream)
+
+    client_options = mock_provider(monkeypatch, respond)
+    assert await models_module.fetch_models(
+        'https://provider.invalid/v1', 'provider-secret',
+    ) == ['model-a', 'model-z']
+    assert stream.consumed == 2
+    assert requests[0].headers['Authorization'] == 'Bearer provider-secret'
+    assert client_options['follow_redirects'] is False
+    assert client_options['trust_env'] is False
+
+
+async def test_invalid_models_json_is_a_safe_provider_error(monkeypatch):
+    upstream = 'private upstream response details'
+    mock_provider(monkeypatch, lambda request: httpx.Response(200, content=upstream.encode()))
+
+    with pytest.raises(ModelProviderError) as caught:
+        await models_module.fetch_models('https://provider.invalid/v1', '')
+
+    assert str(caught.value) == 'The model provider returned an invalid response'
+    assert upstream not in str(caught.value)
+
+
+@pytest.mark.parametrize('status', [302, 401, 503])
+async def test_models_non_2xx_is_a_safe_provider_error(monkeypatch, status):
+    upstream = 'private upstream failure details'
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(
+            status, content=upstream.encode(),
+            headers={'Location': 'https://attacker.invalid/steal'},
+        )
+
+    mock_provider(monkeypatch, respond)
+    with pytest.raises(ModelProviderError) as caught:
+        await models_module.fetch_models('https://provider.invalid/v1', '')
+
+    assert str(caught.value) == 'Unable to retrieve models from the provider'
+    assert upstream not in str(caught.value)
+    assert 'attacker.invalid' not in str(caught.value)
+    assert len(requests) == 1
+
+
 @pytest_asyncio.fixture
 async def model_cache(monkeypatch):
     url = os.environ.get('TEST_REDIS_URL')
