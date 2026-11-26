@@ -168,6 +168,23 @@ async def test_generation_and_active_runs_reject_archive_and_delete(database):
     assert running_conflict.value.status_code == 409
 
 
+@pytest.mark.parametrize('operation', ['archive', 'delete'])
+async def test_active_delivery_rejects_archive_and_delete(database, operation):
+    repo, runs = TaskRepository(database), RunRepository(database)
+    task = await approved_task(database)
+    run = await runs.create(task.id, make_request(task))
+    await _finish_claimed_run(runs, run.id)
+    await _add_delivery(database, run.id, 'delivering')
+    task = await repo.detail(task.id)
+
+    with pytest.raises(TaskError) as conflict:
+        if operation == 'archive':
+            await repo.set_archived(task.id, task.revision, True)
+        else:
+            await repo.delete(task.id, task.revision)
+    assert conflict.value.status_code == 409
+
+
 async def test_delete_removes_only_task_dependency_graph(database):
     repo, runs = TaskRepository(database), RunRepository(database)
     task = await approved_task(database)

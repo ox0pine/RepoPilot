@@ -32,6 +32,7 @@ from repopilot.persistence.deliveries import RunDeliveryRow
 from repopilot.persistence.runs import RunEventRow, RunRow, active_run_id, expect_revision
 
 INTERRUPTED_ERROR = "目标生成已中断，请重试"
+GENERATION_LEASE_DURATION = timedelta(seconds=90)
 MAX_QUERY_LENGTH = 200
 
 
@@ -335,7 +336,7 @@ class TaskRepository:
             generation_id = uuid4()
             row.status = "generating"
             row.generation_id = generation_id
-            row.generation_deadline = now + timedelta(seconds=90)
+            row.generation_deadline = now + GENERATION_LEASE_DURATION
             row.last_feedback = feedback
             row.last_error = None
             row.approved_goal_version = None
@@ -352,6 +353,19 @@ class TaskRepository:
                 source_snapshot=SourceSnapshot.model_validate(row.source_snapshot),
                 previous_goal=previous,
             )
+
+    async def renew_generation(self, task_id: UUID, generation_id: UUID) -> bool:
+        """Extend only the live current attempt without changing its revision."""
+        async with self._transaction() as session:
+            result = await session.execute(update(TaskRow).where(
+                TaskRow.id == task_id,
+                TaskRow.status == "generating",
+                TaskRow.generation_id == generation_id,
+                TaskRow.generation_deadline > func.clock_timestamp(),
+            ).values(
+                generation_deadline=func.clock_timestamp() + GENERATION_LEASE_DURATION,
+            ))
+            return result.rowcount == 1
 
     async def complete_generation(
         self, task_id: UUID, generation_id: UUID, content: GoalContent, model: str,
@@ -429,8 +443,21 @@ class TaskRepository:
 
     @staticmethod
     async def _require_inactive(session: AsyncSession, row: TaskRow) -> None:
-        if row.status == "generating" or await active_run_id(session, row.id) is not None:
-            raise TaskError(409, "目标生成或执行尚未结束，请等待完成后再变更任务")
+        active_delivery = await session.scalar(
+            select(RunDeliveryRow.run_id)
+            .join(RunRow, RunRow.id == RunDeliveryRow.run_id)
+            .where(
+                RunRow.task_id == row.id,
+                RunDeliveryRow.status == "delivering",
+            )
+            .limit(1)
+        )
+        if (
+            row.status == "generating"
+            or await active_run_id(session, row.id) is not None
+            or active_delivery is not None
+        ):
+            raise TaskError(409, "目标生成、执行或交付尚未结束，请等待完成后再变更任务")
 
     async def set_archived(
         self, task_id: UUID, expected_revision: int, archived: bool,

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from cryptography.fernet import Fernet
 from factories import completed_run
 
+from repopilot.api import app as app_module
 from repopilot.integration.delivery import DeliveryService
 from repopilot.persistence.database import GitHubSettingsRow
-from repopilot.persistence.deliveries import DeliveryClaim, DeliveryRepository
+from repopilot.persistence.deliveries import DeliveryClaim, DeliveryRepository, RunDeliveryRow
 from repopilot.persistence.runs import RunRepository
 
 
@@ -17,6 +19,13 @@ async def save_token(database, key: bytes) -> None:
         row = await session.get(GitHubSettingsRow, 1)
         assert row is not None
         row.api_token_ciphertext = Fernet(key).encrypt(b'github-token').decode()
+
+
+async def expire_delivery_lease(database, run_id) -> None:
+    async with database.session() as session, session.begin():
+        row = await session.get(RunDeliveryRow, run_id)
+        assert row is not None
+        row.lease_expires_at = datetime.now(UTC) - timedelta(minutes=1)
 
 
 async def wait_for_delivery(client, run_path: str, status: str) -> dict:
@@ -131,6 +140,40 @@ async def test_failed_delivery_is_sanitized_and_only_manually_retried(
         completed = await wait_for_delivery(client, run_path, 'completed')
         assert completed['error'] is None
         assert len(calls) == 2
+
+
+async def test_lifespan_recovers_expired_deliveries_without_restarting_external_delivery(
+    app_client, database, monkeypatch,
+):
+    repository = DeliveryRepository(database)
+    startup_task, startup_run = await completed_run(database)
+    startup_claim = await repository.claim(startup_task.id, startup_run.id)
+    assert isinstance(startup_claim, DeliveryClaim)
+    await expire_delivery_lease(database, startup_run.id)
+    calls = []
+
+    async def unexpected_deliver(self, claim, credentials):
+        calls.append(claim)
+        raise AssertionError('expired delivery must not restart external Git operations')
+
+    monkeypatch.setattr(DeliveryService, '_deliver', unexpected_deliver)
+    monkeypatch.setattr(app_module, 'GENERATION_REAP_SECONDS', 0.01)
+    startup_path = f'/api/tasks/{startup_task.id}/runs/{startup_run.id}'
+    async with app_client() as client:
+        startup_failure = await wait_for_delivery(client, startup_path, 'failed')
+        assert startup_failure['error'] == '交付因服务中断，结果可能未知；请人工重试以核对同一分支'
+        assert startup_failure['branch'] == startup_claim.branch
+        assert calls == []
+
+        periodic_task, periodic_run = await completed_run(database)
+        periodic_claim = await repository.claim(periodic_task.id, periodic_run.id)
+        assert isinstance(periodic_claim, DeliveryClaim)
+        await expire_delivery_lease(database, periodic_run.id)
+        periodic_path = f'/api/tasks/{periodic_task.id}/runs/{periodic_run.id}'
+        periodic_failure = await wait_for_delivery(client, periodic_path, 'failed')
+        assert periodic_failure['error'] == startup_failure['error']
+        assert periodic_failure['branch'] == periodic_claim.branch
+        assert calls == []
 
 
 async def test_app_shutdown_cancels_drains_and_persists_retryable_failure(

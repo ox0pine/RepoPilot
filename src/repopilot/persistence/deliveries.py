@@ -11,6 +11,7 @@ from sqlalchemy import (
     Text,
     func,
     select,
+    update,
 )
 from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -19,10 +20,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from repopilot.domain.runs import CreateDeliveryRequest, RunDelivery, render_delivery_templates
 from repopilot.domain.tasks import GoalContent, SourceSnapshot, TaskError
-from repopilot.persistence.database import Base, Database
+from repopilot.persistence.database import Base, Database, TaskRow
 from repopilot.persistence.runs import RunRow
 
 LEASE_DURATION = timedelta(minutes=30)
+INTERRUPTED_ERROR = '交付因服务中断，结果可能未知；请人工重试以核对同一分支'
 
 
 class RunDeliveryRow(Base):
@@ -91,6 +93,11 @@ class DeliveryRepository:
         payload = payload or CreateDeliveryRequest()
         try:
             async with self.database.session() as session, session.begin():
+                task = await session.scalar(
+                    select(TaskRow).where(TaskRow.id == task_id).with_for_update()
+                )
+                if task is None:
+                    raise TaskError(404, '对话不存在')
                 run = await self._run(session, task_id, run_id)
                 if run.status != 'completed':
                     raise TaskError(409, '只能交付检查通过且已完成的 Run')
@@ -154,6 +161,20 @@ class DeliveryRepository:
             raise
         except IntegrityError:
             raise TaskError(409, '修复分支已被其他 Run 使用，请更换分支模板') from None
+        except SQLAlchemyError:
+            raise TaskError(500, '交付数据暂时无法读写，请稍后重试') from None
+
+    async def recover_expired(self) -> None:
+        """Fail interrupted attempts without starting another external delivery."""
+        try:
+            async with self.database.session() as session, session.begin():
+                await session.execute(update(RunDeliveryRow).where(
+                    RunDeliveryRow.status == 'delivering',
+                    RunDeliveryRow.lease_expires_at <= func.clock_timestamp(),
+                ).values(
+                    status='failed', error=INTERRUPTED_ERROR,
+                    updated_at=func.clock_timestamp(), lease_expires_at=func.clock_timestamp(),
+                ))
         except SQLAlchemyError:
             raise TaskError(500, '交付数据暂时无法读写，请稍后重试') from None
 

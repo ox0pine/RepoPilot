@@ -5,6 +5,7 @@ import os
 import subprocess
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,6 +15,7 @@ import httpx
 import pytest
 from factories import PATCH, completed_run, make_goal, make_source
 from pydantic import ValidationError
+from sqlalchemy import event
 
 from repopilot.domain.runs import (
     CreateDeliveryRequest,
@@ -25,7 +27,7 @@ from repopilot.domain.tasks import TaskError
 from repopilot.execution.git import GitHubGitCredentials
 from repopilot.integration import delivery as delivery_module
 from repopilot.integration.delivery import DeliveryService
-from repopilot.persistence.deliveries import DeliveryClaim, DeliveryRepository
+from repopilot.persistence.deliveries import DeliveryClaim, DeliveryRepository, RunDeliveryRow
 from repopilot.persistence.runs import RunRepository
 from repopilot.persistence.settings import GitHubEncryptionUnavailableError
 from repopilot.persistence.tasks import TaskRepository
@@ -93,6 +95,77 @@ async def test_delivery_is_single_flight_and_completed_result_is_idempotent(data
     duplicate = await repository.claim(task.id, run.id)
     assert isinstance(duplicate, RunDelivery) and duplicate == delivered
     assert (await RunRepository(database).detail(task.id, run.id)).delivery == delivered
+
+
+async def test_delivery_claim_locks_task_before_run(database):
+    task, run = await completed_run(database)
+    locks = []
+
+    def capture_lock(_connection, _cursor, statement, _parameters, _context, _many):
+        if 'FOR UPDATE' not in statement:
+            return
+        if 'FROM tasks' in statement:
+            locks.append('task')
+        elif 'FROM runs' in statement:
+            locks.append('run')
+
+    event.listen(database.engine.sync_engine, 'before_cursor_execute', capture_lock)
+    try:
+        claim = await DeliveryRepository(database).claim(task.id, run.id)
+    finally:
+        event.remove(database.engine.sync_engine, 'before_cursor_execute', capture_lock)
+
+    assert isinstance(claim, DeliveryClaim)
+    assert locks == ['task', 'run']
+
+
+async def test_expired_delivery_recovery_is_idempotent_and_fences_the_interrupted_attempt(database):
+    repository = DeliveryRepository(database)
+    expired_task, expired_run = await completed_run(database)
+    expired_claim = await repository.claim(expired_task.id, expired_run.id)
+    assert isinstance(expired_claim, DeliveryClaim)
+    active_task, active_run = await completed_run(database)
+    active_claim = await repository.claim(active_task.id, active_run.id)
+    assert isinstance(active_claim, DeliveryClaim)
+    completed_task, completed_run_row = await completed_run(database)
+    completed_claim = await repository.claim(completed_task.id, completed_run_row.id)
+    assert isinstance(completed_claim, DeliveryClaim)
+    completed = await repository.complete(
+        completed_claim, commit_sha='b' * 40,
+        branch_url=f'https://github.com/example/repo/tree/{completed_claim.branch}',
+        compare_url=f'https://github.com/example/repo/compare/main...{completed_claim.branch}',
+    )
+    active_before = (await RunRepository(database).detail(active_task.id, active_run.id)).delivery
+    async with database.session() as session, session.begin():
+        row = await session.get(RunDeliveryRow, expired_run.id)
+        assert row is not None
+        row.lease_expires_at = datetime.now(UTC) - timedelta(minutes=1)
+
+    await asyncio.gather(
+        repository.recover_expired(), DeliveryRepository(database).recover_expired(),
+    )
+    await repository.recover_expired()
+
+    runs = RunRepository(database)
+    recovered = (await runs.detail(expired_task.id, expired_run.id)).delivery
+    assert recovered is not None and recovered.status == 'failed'
+    assert recovered.error == '交付因服务中断，结果可能未知；请人工重试以核对同一分支'
+    assert (await runs.detail(active_task.id, active_run.id)).delivery == active_before
+    assert (await runs.detail(completed_task.id, completed_run_row.id)).delivery == completed
+
+    with pytest.raises(TaskError) as stale:
+        await repository.complete(
+            expired_claim, commit_sha='c' * 40,
+            branch_url=f'https://github.com/example/repo/tree/{expired_claim.branch}',
+            compare_url=f'https://github.com/example/repo/compare/main...{expired_claim.branch}',
+        )
+    assert stale.value.status_code == 409
+    await repository.fail(expired_claim, 'stale worker failure')
+    assert (await runs.detail(expired_task.id, expired_run.id)).delivery == recovered
+
+    retry = await repository.claim(expired_task.id, expired_run.id)
+    assert isinstance(retry, DeliveryClaim)
+    assert retry.token != expired_claim.token and retry.branch == expired_claim.branch
 
 
 async def test_failed_delivery_can_be_explicitly_retried_on_same_branch(database):

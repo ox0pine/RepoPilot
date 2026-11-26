@@ -27,6 +27,8 @@ from repopilot.persistence.settings import (
 )
 from repopilot.persistence.tasks import INTERRUPTED_ERROR, GenerationAttempt, TaskRepository
 
+GENERATION_RENEW_SECONDS = 30
+
 
 class TaskService:
     def __init__(
@@ -90,6 +92,17 @@ class TaskService:
             ):
                 raise outcome
 
+    async def _renew_attempt(self, attempt: GenerationAttempt) -> None:
+        while True:
+            await asyncio.sleep(GENERATION_RENEW_SECONDS)
+            # A stuck renewal must not leave the model call running after its lease.
+            async with asyncio.timeout(GENERATION_RENEW_SECONDS):
+                renewed = await self.repository.renew_generation(
+                    attempt.task_id, attempt.generation_id,
+                )
+            if not renewed:
+                raise TaskError(409, "目标已更新，请重新确认")
+
     async def generate(self, task_id: UUID, payload: GenerateGoalRequest) -> TaskDetail:
         # Resolve the short commit even when cancellation arrives during startup,
         # so a committed generating row can still be retired immediately.
@@ -117,9 +130,22 @@ class TaskService:
                 raise TaskError(503, "模型配置暂时不可用，请检查设置后重试") from None
             if not settings.model.strip():
                 raise TaskError(503, "请先在设置中配置并选择模型")
-            content = await self.goal_client.generate(
+            generation = asyncio.create_task(self.goal_client.generate(
                 settings, attempt.source_snapshot, attempt.previous_goal, attempt.feedback,
-            )
+            ))
+            renewal = asyncio.create_task(self._renew_attempt(attempt))
+            try:
+                done, _ = await asyncio.wait(
+                    (generation, renewal), return_when=asyncio.FIRST_COMPLETED,
+                )
+                if renewal in done:
+                    # Lease loss or a failed renewal wins over an unbounded model call.
+                    await renewal
+                content = await generation
+            finally:
+                generation.cancel()
+                renewal.cancel()
+                await asyncio.gather(generation, renewal, return_exceptions=True)
             return await self.repository.complete_generation(
                 task_id, attempt.generation_id, content, settings.model,
             )

@@ -43,13 +43,19 @@ logger = logging.getLogger(__name__)
 
 async def reap_generation_leases(
     repository: TaskRepository, stop: asyncio.Event, interval: float,
+    delivery_repository: DeliveryRepository | None = None,
 ) -> None:
-    """Retire expired goal-generation leases until the API shuts down."""
+    """Retire expired goal-generation and delivery leases until the API shuts down."""
     while not stop.is_set():
         try:
             await repository.recover_expired()
         except Exception:  # noqa: BLE001 - one failed sweep must not stop later ones
             logger.warning("Generation lease recovery failed; retrying")
+        if delivery_repository is not None:
+            try:
+                await delivery_repository.recover_expired()
+            except Exception:  # noqa: BLE001 - one failed sweep must not stop later ones
+                logger.warning("Delivery lease recovery failed; retrying")
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval)
         except TimeoutError:
@@ -75,7 +81,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         GitHubSourceClient(), GoalClient(),
     )
     run_repository = RunRepository(database, default_image=runtime.execution_image)
-    delivery_service = DeliveryService(DeliveryRepository(database), github_repository)
+    delivery_repository = DeliveryRepository(database)
+    delivery_service = DeliveryService(delivery_repository, github_repository)
     worker_repository = WorkerHeartbeatRepository(database)
 
     @asynccontextmanager
@@ -94,7 +101,9 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             except (RedisError, OSError):
                 raise RuntimeError("Unable to connect to Redis model cache") from None
             reaper = asyncio.create_task(
-                reap_generation_leases(task_repository, stop_reaper, GENERATION_REAP_SECONDS)
+                reap_generation_leases(
+                    task_repository, stop_reaper, GENERATION_REAP_SECONDS, delivery_repository,
+                )
             )
             yield
         finally:
