@@ -28,6 +28,7 @@ HEARTBEAT_SECONDS = 2
 POLL_SECONDS = 1
 CANCEL_POLL_SECONDS = 1
 LEASE_RENEW_SECONDS = 2
+RECOVERY_SCAN_SECONDS = 5
 # Workspace Docker CLI calls default to 60 seconds. Let every old create/start
 # process finish before the final absence check after a worker ownership change.
 RECOVERY_QUIESCE_SECONDS = 65
@@ -330,6 +331,8 @@ class Worker:
             heartbeat = asyncio.create_task(self._heartbeat(worker_id, lost, stopping))
             if not await self._recover(stopping, lost):
                 return
+            loop = asyncio.get_running_loop()
+            next_recovery = loop.time() + RECOVERY_SCAN_SECONDS
             while not stopping.is_set():
                 done = {task for task in active if task.done()}
                 for task in done:
@@ -342,6 +345,13 @@ class Worker:
                         logger.error('Run slot failed; stopping claims and cancelling other slots')
                 if stopping.is_set():
                     break
+                if loop.time() >= next_recovery:
+                    # The expired-only repository query uses runs_recovery; do not
+                    # turn the one-second claim poll into a full running-row scan.
+                    if not await self._recover(stopping, lost):
+                        stopping.set()
+                        break
+                    next_recovery = loop.time() + RECOVERY_SCAN_SECONDS
                 while len(active) < self.concurrency and not stopping.is_set():
                     try:
                         run = await self.repository.claim()

@@ -508,6 +508,54 @@ async def test_startup_recovery_ignores_unexpired_run_and_takes_expired_run(
         await asyncio.wait_for(job, 5)
 
 
+async def test_surviving_worker_recovers_run_expiring_after_its_startup_scan(
+    database, repositories, monkeypatch,
+):
+    monkeypatch.setattr(worker_module, 'RECOVERY_QUIESCE_SECONDS', 0)
+    monkeypatch.setattr(worker_module, 'RECOVERY_SCAN_SECONDS', 0.05)
+    task, run = await enqueue(database)
+    runs = RunRepository(database)
+    stale = await runs.claim()
+    assert stale is not None
+    engine = ControlledEngine(cleanup_wait=True)
+    startup_scanned = asyncio.Event()
+    running = RunRepository.running
+
+    async def observe_recovery_scan(self, *, expired_only=False):
+        summaries = await running(self, expired_only=expired_only)
+        if expired_only:
+            startup_scanned.set()
+        return summaries
+
+    monkeypatch.setattr(RunRepository, 'running', observe_recovery_scan)
+    async with running_worker(database, repositories, engine) as (stop, job):
+        # Do not expire the lease until the surviving worker's initial scan has
+        # provably ignored it; recovery below cannot be another startup path.
+        await asyncio.wait_for(startup_scanned.wait(), 5)
+        before = await runs.detail(task.id, run.id)
+        assert before.status == 'running' and before.finished_at is None
+        assert engine.cleanups == [] and not job.done()
+
+        await expire_lease(database, run.id)
+        await asyncio.wait_for(engine.cleanup_started.wait(), 5)
+        during = await runs.detail(task.id, run.id)
+        assert during.status == 'running' and during.finished_at is None
+        assert not await runs.append_event(
+            run.id, stale.worker_token, 'assistant', {'text': 'Expired owner'},
+        )
+
+        engine.cleanup_release.set()
+        recovered = await eventually(
+            lambda: runs.detail(task.id, run.id),
+            lambda detail: detail.status == 'interrupted',
+        )
+        assert recovered.finished_at is not None
+        assert engine.cleanups == [run.id, run.id]
+        assert engine.calls == []
+        stop.set()
+        await asyncio.wait_for(job, 5)
+
+
 async def test_lost_lease_stops_execution_without_terminal_write(database, repositories, monkeypatch):
     task, run = await enqueue(database)
     engine = ControlledEngine()
